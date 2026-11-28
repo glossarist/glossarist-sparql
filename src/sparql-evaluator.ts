@@ -14,7 +14,8 @@ export type Solution = Record<string, Term>;
 export interface EvalOptions { deadlineMs?: number; maxSolutions?: number }
 
 const MAX_SOLUTIONS_DEFAULT = 100_000;
-const XSD = "http://www.w3.org/2001/XMLSchema#"; // codeql[js/incomplete-hostname-regexp]: plain IRI string constant, never used as a RegExp
+// codeql[js/incomplete-hostname-regexp] Plain IRI string constant, never used as a RegExp.
+const XSD = "http://www.w3.org/2001/XMLSchema#";
 
 type Store = { match(s?: Term, p?: Term, o?: Term): Quad[] };
 
