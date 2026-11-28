@@ -1,7 +1,10 @@
 // SPARQL v0 evaluator over the QuadStore.
 // Solutions = var→Term bindings. Filters apply at group end (proper scoping).
 // Guards: wall-clock deadline + query cost ceiling (solution blow-up cap).
-import type { Query, SelectQuery, Group, Expr } from "./sparql-parser.js";
+// Aggregation (GROUP BY / HAVING / aggregates in the SELECT projection) runs
+// after the BGP-level solution ceiling; property paths (alternatives,
+// zero-or-more) evaluate with ALP cycle protection.
+import type { Query, SelectQuery, Group, GroupElement, Expr, PathExpr, OrderItem } from "./sparql-parser.js";
 import { isVar, termKey, literal, iri, type Term, type PatternTerm, type TriplePattern, type Quad } from "./terms.js";
 
 export class SparqlTimeoutError extends Error {}
@@ -11,6 +14,9 @@ export type Solution = Record<string, Term>;
 export interface EvalOptions { deadlineMs?: number; maxSolutions?: number }
 
 const MAX_SOLUTIONS_DEFAULT = 100_000;
+const XSD = "http://www.w3.org/2001/XMLSchema#";
+
+type Store = { match(s?: Term, p?: Term, o?: Term): Quad[] };
 
 class EvalCtx {
   constructor(readonly deadline: number, readonly maxSolutions: number) {}
@@ -95,7 +101,7 @@ function sharesDomain(a: Solution, b: Solution): boolean {
   return false;
 }
 
-function evalBgp(store: { match(s?: Term, p?: Term, o?: Term): Quad[] }, triples: TriplePattern[], input: Solution[], ctx: EvalCtx): Solution[] {
+function evalBgp(store: Store, triples: TriplePattern[], input: Solution[], ctx: EvalCtx): Solution[] {
   let solutions = input;
   for (const tp of triples) {
     const next: Solution[] = [];
@@ -117,13 +123,17 @@ function evalBgp(store: { match(s?: Term, p?: Term, o?: Term): Quad[] }, triples
   return solutions;
 }
 
-function evalGroup(group: Group, store: { match(s?: Term, p?: Term, o?: Term): Quad[] }, input: Solution[], ctx: EvalCtx): Solution[] {
+function evalGroup(group: Group, store: Store, input: Solution[], ctx: EvalCtx): Solution[] {
   let solutions = input;
   const filters: Expr[] = [];
   for (const element of group) {
     if (element.type === "filter") { filters.push(element.expr); continue; }
     if (element.type === "bgp") {
       solutions = evalBgp(store, element.triples, solutions, ctx);
+      continue;
+    }
+    if (element.type === "path") {
+      solutions = evalPathPattern(store, element, solutions, ctx);
       continue;
     }
     if (element.type === "optional") {
@@ -142,7 +152,7 @@ function evalGroup(group: Group, store: { match(s?: Term, p?: Term, o?: Term): Q
       // A subquery is evaluated bottom-up against the store with the outer
       // deadline and cost ceiling, then hash-joined on the shared variables.
       const inner = evalSelectPipeline(element.query, store, ctx);
-      solutions = hashJoin(solutions, projectSolutions(inner.solutions, element.query.vars), ctx);
+      solutions = hashJoin(solutions, projectSolutions(inner.solutions, projectionNames(element.query)), ctx);
       continue;
     }
     if (element.type === "bind") {
@@ -193,7 +203,7 @@ function evalGroup(group: Group, store: { match(s?: Term, p?: Term, o?: Term): Q
   return solutions;
 }
 
-function evalExpr(expr: Expr, solution: Solution, store: { match(s?: Term, p?: Term, o?: Term): Quad[] }, ctx: EvalCtx): Term | null {
+function evalExpr(expr: Expr, solution: Solution, store: Store, ctx: EvalCtx): Term | null {
   switch (expr.type) {
     case "term": {
       if (isVar(expr.term)) return solution[expr.term.name] ?? null;
@@ -232,8 +242,12 @@ function evalExpr(expr: Expr, solution: Solution, store: { match(s?: Term, p?: T
       // NOT EXISTS). Inner variables are scoped to the EXISTS pattern.
       const found = evalGroup(expr.pattern, store, [solution], ctx).length > 0;
       const truth = found !== expr.negated;
-      return truth ? literal("true", { datatype: "http://www.w3.org/2001/XMLSchema#boolean" }) : literal("false", { datatype: "http://www.w3.org/2001/XMLSchema#boolean" });
+      return truth ? literal("true", { datatype: `${XSD}boolean` }) : literal("false", { datatype: `${XSD}boolean` });
     }
+    case "aggregate":
+      // Aggregates only evaluate inside the grouping phase (§18.2.4.1 lowers
+      // them to precomputed variables); anywhere else is a query error.
+      throw new Error("aggregate used outside a grouping context");
     case "call": {
       switch (expr.name) {
         case "bound": {
@@ -311,32 +325,56 @@ function effectiveBoolean(term: Term | null): boolean | null {
   return null; // type error
 }
 
-/** Full select pipeline: WHERE group, then ORDER BY, DISTINCT, OFFSET, LIMIT.
- * Used by the top-level SELECT form and by in-group subqueries. */
-function evalSelectPipeline(query: SelectQuery, store: { match(s?: Term, p?: Term, o?: Term): Quad[] }, ctx: EvalCtx): { solutions: Solution[]; allVars: string[] } {
+/** Full select pipeline: WHERE group, aggregation (when present), ORDER BY,
+ * DISTINCT, OFFSET, LIMIT. Used by the top-level SELECT form and by
+ * in-group subqueries. */
+function evalSelectPipeline(query: SelectQuery, store: Store, ctx: EvalCtx): { solutions: Solution[]; allVars: string[] } {
   let solutions = evalGroup(query.where, store, [{}], ctx);
   const allVars = collectVars(query.where);
-  const vars = query.vars ?? allVars;
 
+  // Aggregation (GROUP BY, or the implicit single group when aggregates
+  // appear in SELECT/HAVING/ORDER BY) runs after the solution ceiling: the
+  // guard fires on BGP cardinality before any grouping work happens.
+  const aggregateQuery = hasAggregation(query);
+  if (aggregateQuery) solutions = evalAggregatePhase(query, solutions, store, ctx);
+  else if (query.selectExprs.length > 0) {
+    // Non-aggregate SELECT expressions extend each solution (§18.2.4.4,
+    // Extend); scoping is immediate, so later expressions see earlier aliases.
+    solutions = solutions.map((solution) => {
+      const ext = { ...solution };
+      for (const se of query.selectExprs) {
+        try { const v = evalExpr(se.expr, ext, store, ctx); if (v !== null) ext[se.name] = v; } catch { /* error → unbound */ }
+      }
+      return ext;
+    });
+  }
+
+  // ORDER BY runs over group rows, so SELECT-expression aliases are in scope
+  // (§18.2.5.1: ordering precedes projection). Aggregate-bearing order
+  // expressions were precomputed into hidden __ordN bindings per group.
+  const precomputed = query.order.map((item) => item.kind === "expr" && aggregateQuery && containsAggregate(item.expr));
   if (query.order.length > 0) {
     solutions = [...solutions].sort((a, b) => {
-      for (const { name, desc } of query.order) {
-        const ta = a[name], tb = b[name];
+      for (let i = 0; i < query.order.length; i++) {
+        const item: OrderItem = query.order[i];
+        const ta = orderTerm(item, a, i, precomputed[i], store, ctx);
+        const tb = orderTerm(item, b, i, precomputed[i], store, ctx);
         if (ta === undefined && tb === undefined) continue;
         if (ta === undefined) return 1; // unbound sorts last
         if (tb === undefined) return -1;
         const cmp = compareTerms(ta, tb) ?? compareStrings(termKey(ta), termKey(tb));
-        if (cmp !== 0) return desc ? -cmp : cmp;
+        if (cmp !== 0) return item.desc ? -cmp : cmp;
       }
       return 0;
     });
   }
 
   if (query.distinct) {
+    const names = projectionNames(query) ?? allVars;
     const distinctKeys = new Set<string>();
     const deduped: Solution[] = [];
     for (const solution of solutions) {
-      const key = vars.map((v) => (solution[v] ? termKey(solution[v]) : "")).join("|");
+      const key = names.map((v) => (solution[v] ? termKey(solution[v]) : "")).join("|");
       if (distinctKeys.has(key)) continue;
       distinctKeys.add(key);
       deduped.push(solution);
@@ -344,9 +382,22 @@ function evalSelectPipeline(query: SelectQuery, store: { match(s?: Term, p?: Ter
     solutions = deduped;
   }
 
+  if (aggregateQuery) solutions = solutions.map(stripHidden);
   if (query.offset > 0) solutions = solutions.slice(query.offset);
   if (query.limit !== null) solutions = solutions.slice(0, query.limit);
   return { solutions, allVars };
+}
+
+function orderTerm(item: OrderItem, solution: Solution, index: number, precomputed: boolean, store: Store, ctx: EvalCtx): Term | undefined {
+  if (item.kind === "var") return solution[item.name];
+  if (precomputed) return solution[`__ord${index}`];
+  try { return evalExpr(item.expr, solution, store, ctx) ?? undefined; } catch { return undefined; }
+}
+
+function stripHidden(solution: Solution): Solution {
+  const out: Solution = {};
+  for (const k of Object.keys(solution)) if (!k.startsWith("__")) out[k] = solution[k];
+  return out;
 }
 
 // ---- public entry ----------------------------------------------------------
@@ -385,27 +436,392 @@ export function evaluate(store: { match(s?: Term, p?: Term, o?: Term): Quad[]; s
   }
 
   const { solutions, allVars } = evalSelectPipeline(query, store, ctx);
-  const vars = query.vars ?? allVars;
 
+  // Reported vars follow the SELECT clause order: plain variables first (only
+  // those visible in the pattern), then the (expr AS ?var) aliases, which are
+  // always reported even when a group left them unbound.
+  const names = projectionNames(query);
   return {
-    vars: vars === null ? allVars : vars.filter((v) => allVars.includes(v)),
+    vars: names === null ? allVars : [...names.filter((v) => allVars.includes(v)), ...query.selectExprs.map((e) => e.name)],
     bindings: solutions,
   };
 }
 
 function compareStrings(a: string, b: string): number { return a < b ? -1 : a > b ? 1 : 0; }
 
+// ---- aggregation (SPARQL 1.1 §11, §18.5.1) ---------------------------------
+
+type AggregateExpr = Extract<Expr, { type: "aggregate" }>;
+interface LoweredAgg { node: AggregateExpr; name: string }
+/** Per-group evaluation context: key bindings (exact), the group members, and
+ * evalRow used for non-aggregate expressions — group keys resolve exactly,
+ * other member variables read like Sample() over the group (§18.2.4.1). */
+interface AggGroup { keyBindings: Solution; members: Solution[] }
+
+function projectionNames(query: SelectQuery): string[] | null {
+  if (query.vars === null) return null;
+  return [...query.vars, ...query.selectExprs.map((e) => e.name)];
+}
+
+function containsAggregate(expr: Expr): boolean {
+  switch (expr.type) {
+    case "aggregate": return true;
+    case "or": case "and": return containsAggregate(expr.left) || containsAggregate(expr.right);
+    case "not": return containsAggregate(expr.inner);
+    case "compare": return containsAggregate(expr.left) || containsAggregate(expr.right);
+    case "call": return expr.args.some(containsAggregate);
+    case "exists": case "term": return false;
+  }
+}
+
+function hasAggregation(query: SelectQuery): boolean {
+  if (query.groupBy.length > 0) return true;
+  if (query.selectExprs.some((se) => containsAggregate(se.expr))) return true;
+  if (query.having.some(containsAggregate)) return true;
+  return query.order.some((o) => o.kind === "expr" && containsAggregate(o.expr));
+}
+
+/** Replaces every aggregate in the expression with a hidden variable reference
+ * (§18.2.4.1 "Replace R(...) with agg_i"), collecting them for per-group
+ * computation. */
+function lowerAggregates(expr: Expr, sink: LoweredAgg[]): Expr {
+  switch (expr.type) {
+    case "aggregate": {
+      const name = `__agg${sink.length}`;
+      sink.push({ node: expr, name });
+      return { type: "term", term: { kind: "var", name } };
+    }
+    case "or": case "and": return { type: expr.type, left: lowerAggregates(expr.left, sink), right: lowerAggregates(expr.right, sink) };
+    case "not": return { type: "not", inner: lowerAggregates(expr.inner, sink) };
+    case "compare": return { type: "compare", op: expr.op, left: lowerAggregates(expr.left, sink), right: lowerAggregates(expr.right, sink) };
+    case "call": return { type: "call", name: expr.name, args: expr.args.map((a) => lowerAggregates(a, sink)) };
+    case "exists": case "term": return expr;
+  }
+}
+
+/** Grouping + HAVING + per-group aggregate projection (§18.2.4.1-§18.2.4.2).
+ * Without GROUP BY the whole solution multiset forms one implicit group —
+ * even an empty one (§11: "a single group"), so COUNT over no solutions
+ * yields one row with 0. */
+function evalAggregatePhase(query: SelectQuery, solutions: Solution[], store: Store, ctx: EvalCtx): Solution[] {
+  // 1. Grouping: the key is the evaluated GROUP BY condition list; ListEval
+  // errors (unbound expressions) group together under one key.
+  const groups = new Map<string, AggGroup>();
+  if (query.groupBy.length === 0) {
+    groups.set("", { keyBindings: {}, members: solutions });
+  } else {
+    for (const mu of solutions) {
+      const parts: string[] = [];
+      const keyBindings: Solution = {};
+      for (const cond of query.groupBy) {
+        let value: Term | null = null;
+        try { value = evalExpr(cond.expr, mu, store, ctx); } catch { value = null; }
+        if (value === null) {
+          parts.push(" unbound"); // distinct from any termKey
+        } else {
+          parts.push(termKey(value));
+          if (cond.as) keyBindings[cond.as] = value;
+          if (cond.expr.type === "term" && isVar(cond.expr.term)) keyBindings[cond.expr.term.name] = value;
+        }
+      }
+      const key = parts.join("|");
+      const g = groups.get(key);
+      if (g) g.members.push(mu);
+      else groups.set(key, { keyBindings, members: [mu] });
+      ctx.check(groups.size);
+    }
+  }
+
+  // 2. Lowering: aggregates in SELECT/HAVING/ORDER expressions become hidden
+  // variables computed once per group.
+  const sink: LoweredAgg[] = [];
+  const loweredSelect = query.selectExprs.map((se) => ({ name: se.name, expr: lowerAggregates(se.expr, sink) }));
+  const loweredHaving = query.having.map((h) => lowerAggregates(h, sink));
+  const loweredOrder = query.order.map((o) => (o.kind === "expr" ? { ...o, expr: lowerAggregates(o.expr, sink) } : o));
+
+  // 3. Per-group evaluation: HAVING first (SELECT aliases are not visible to
+  // it), then the projected aliases.
+  const rows: Solution[] = [];
+  for (const g of groups.values()) {
+    const hidden: Solution = {};
+    for (const a of sink) {
+      try { const v = evalAggregateFn(a.node, g.members, store, ctx); if (v !== null) hidden[a.name] = v; } catch { /* error → var unbound */ }
+    }
+    // non-aggregate variables: keys exactly, other members à la Sample()
+    const evalRow: Solution = { ...(g.members[0] ?? {}), ...g.keyBindings, ...hidden };
+    let keep = true;
+    for (const h of loweredHaving) {
+      try {
+        if (effectiveBoolean(evalExpr(h, evalRow, store, ctx)) !== true) { keep = false; break; }
+      } catch { keep = false; break; }
+    }
+    if (!keep) continue;
+    const row: Solution = { ...g.keyBindings };
+    for (const { name, expr } of loweredSelect) {
+      try { const v = evalExpr(expr, evalRow, store, ctx); if (v !== null) row[name] = v; } catch { /* alias unbound */ }
+    }
+    for (let i = 0; i < loweredOrder.length; i++) {
+      const o = loweredOrder[i];
+      if (o.kind === "expr" && containsAggregate(o.expr)) {
+        try { const v = evalExpr(o.expr, evalRow, store, ctx); if (v !== null) row[`__ord${i}`] = v; } catch { /* unbound */ }
+      }
+    }
+    rows.push(row);
+    ctx.check(rows.length);
+  }
+  return rows;
+}
+
+/** Set functions over one group's solutions (§18.5.1). Errors return null →
+ * the alias stays unbound (AggregateJoin ignores errors). */
+function evalAggregateFn(node: AggregateExpr, members: Solution[], store: Store, ctx: EvalCtx): Term | null {
+  if (node.arg === null) { // COUNT(*): cardinality of the group (§18.5.1 special case)
+    if (!node.distinct) return intLiteral(members.length);
+    const seen = new Set<string>();
+    for (const mu of members) seen.add(solutionKey(mu));
+    return intLiteral(seen.size);
+  }
+  // Per-solution argument evaluation; unbound and error values are skipped.
+  const values: Term[] = [];
+  const seen = node.distinct ? new Set<string>() : null;
+  for (const mu of members) {
+    let v: Term | null = null;
+    try { v = evalExpr(node.arg, mu, store, ctx); } catch { v = null; }
+    if (v === null) continue;
+    const k = termKey(v);
+    if (seen) { if (seen.has(k)) continue; seen.add(k); }
+    values.push(v);
+  }
+  switch (node.func) {
+    case "count":
+      return intLiteral(values.length);
+    case "sum": {
+      // Sum(S) = "0"^^xsd:integer when empty; type promotion per op:numeric-add
+      let sum = 0, level = 0;
+      for (const v of values) {
+        const n = numericOperand(v);
+        if (n === null) return null;
+        sum += n;
+        level = Math.max(level, numericLevel(v));
+      }
+      return numericLiteral(sum, level);
+    }
+    case "avg": {
+      // Avg(M) = "0"^^xsd:integer where Count(M) = 0; Sum(M)/Count(M) otherwise.
+      // Integer/integer division promotes to xsd:decimal (op:numeric-divide).
+      if (values.length === 0) return literal("0", { datatype: `${XSD}integer` });
+      let sum = 0, level = 0;
+      for (const v of values) {
+        const n = numericOperand(v);
+        if (n === null) return null;
+        sum += n;
+        level = Math.max(level, numericLevel(v));
+      }
+      return numericLiteral(sum / values.length, Math.max(level, 1));
+    }
+    case "min": case "max": {
+      // Min({}) = error; ordered per the ORDER BY ordering; unordered pairs error.
+      if (values.length === 0) return null;
+      let best: Term | null = null;
+      for (const v of values) {
+        if (best === null) { best = v; continue; }
+        const cmp = compareTerms(v, best);
+        if (cmp === null) return null;
+        if (node.func === "min" ? cmp < 0 : cmp > 0) best = v;
+      }
+      return best;
+    }
+    case "sample":
+      return values[0] ?? null; // Sample({}) = error
+    case "group_concat": {
+      // GroupConcat(S, sep) = "" where |S| = 0; default separator U+0020.
+      let out = "";
+      for (const v of values) {
+        if (v.kind !== "literal") return null; // CONCAT over a non-literal is an error
+        out += out.length === 0 ? v.value : node.separator + v.value;
+      }
+      return literal(out);
+    }
+  }
+}
+
+function solutionKey(mu: Solution): string {
+  return Object.keys(mu).sort().map((k) => `${k}=${termKey(mu[k])}`).join("|");
+}
+
+const NUMERIC_LEVELS: Record<string, number> = {
+  [`${XSD}integer`]: 0, [`${XSD}decimal`]: 1, [`${XSD}float`]: 2, [`${XSD}double`]: 3,
+};
+
+/** Strict numeric operand per §17.1: numeric datatypes only (plain literals
+ * are NOT numbers). */
+function numericOperand(t: Term): number | null {
+  if (t.kind !== "literal" || t.lang) return null;
+  if (NUMERIC_LEVELS[t.datatype ?? ""] === undefined) return null;
+  const n = Number(t.value);
+  return Number.isNaN(n) ? null : n;
+}
+
+function numericLevel(t: Term): number {
+  return t.kind === "literal" ? NUMERIC_LEVELS[t.datatype ?? ""] ?? 0 : 0;
+}
+
+function numericLiteral(n: number, level: number): Term {
+  const dt = level >= 3 ? "double" : level === 2 ? "float" : level === 1 ? "decimal" : "integer";
+  return literal(String(n), { datatype: `${XSD}${dt}` });
+}
+
+function intLiteral(n: number): Term {
+  return literal(String(n), { datatype: `${XSD}integer` });
+}
+
+// ---- property paths (SPARQL 1.1 §9, §18.4) ---------------------------------
+
+/** Evaluates a path element: plain IRI (single match), alternatives (§18.4
+ * Union semantics), or ZeroOrMorePath (distinct reachable nodes, ALP). */
+function evalPathPattern(store: Store, el: Extract<GroupElement, { type: "path" }>, input: Solution[], ctx: EvalCtx): Solution[] {
+  const out: Solution[] = [];
+  for (const solution of input) {
+    const s = substitute(el.s, solution);
+    const o = substitute(el.o, solution);
+    const sName = isVar(el.s) ? el.s.name : null;
+    const oName = isVar(el.o) ? el.o.name : null;
+    if (el.path.type === "iri") {
+      for (const quad of store.match(s ?? undefined, el.path.iri, o ?? undefined)) {
+        const ext = { ...solution };
+        if (s === null && sName) ext[sName] = quad.s;
+        if (o === null && oName) ext[oName] = quad.o;
+        out.push(ext);
+        ctx.check(out.length);
+      }
+      continue;
+    }
+    if (el.path.type === "alt") {
+      for (const option of el.path.options) {
+        if (option.type !== "iri") continue; // parse-time guarantees IRIs, defensive
+        for (const quad of store.match(s ?? undefined, option.iri, o ?? undefined)) {
+          const ext = { ...solution };
+          if (s === null && sName) ext[sName] = quad.s;
+          if (o === null && oName) ext[oName] = quad.o;
+          out.push(ext);
+          ctx.check(out.length);
+        }
+      }
+      continue;
+    }
+    // ZeroOrMorePath: distinct nodes reachable from one endpoint (ALP),
+    // including the zero-length endpoint itself (§18.4). The step path is
+    // the operator's inner expression (iri or an alternative).
+    const step = el.path.inner;
+    if (s !== null && o === null) {
+      for (const n of alpForward(store, step, s)) {
+        out.push({ ...solution, [oName as string]: n });
+        ctx.check(out.length);
+      }
+    } else if (s === null && o !== null) {
+      for (const n of alpBackward(store, step, o)) {
+        out.push({ ...solution, [sName as string]: n });
+        ctx.check(out.length);
+      }
+    } else if (s !== null && o !== null) {
+      const reachable = termKey(s) === termKey(o) || alpForward(store, step, s).some((n) => termKey(n) === termKey(o));
+      if (reachable) { out.push({ ...solution }); ctx.check(out.length); }
+    } else {
+      // both unbound: every pair of nodes connected by the reflexive closure
+      for (const t of graphNodes(store)) {
+        for (const n of alpForward(store, step, t)) {
+          out.push({ ...solution, [sName as string]: t, [oName as string]: n });
+          ctx.check(out.length);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** One forward step eval(x, path): objects of (x, path, ?), alt = union. */
+function stepNeighbors(store: Store, path: PathExpr, x: Term): Term[] {
+  if (path.type === "iri") return store.match(x, path.iri, undefined).map((q) => q.o);
+  if (path.type === "zeroOrMore") throw new Error("nested zero-or-more paths are not supported"); // rejected at parse time
+  const out: Term[] = [];
+  const seen = new Set<string>();
+  for (const opt of path.options) {
+    for (const t of stepNeighbors(store, opt, x)) {
+      const k = termKey(t);
+      if (!seen.has(k)) { seen.add(k); out.push(t); }
+    }
+  }
+  return out;
+}
+
+function stepSubjects(store: Store, path: PathExpr, x: Term): Term[] {
+  if (path.type === "iri") return store.match(undefined, path.iri, x).map((q) => q.s);
+  if (path.type === "zeroOrMore") throw new Error("nested zero-or-more paths are not supported"); // rejected at parse time
+  const out: Term[] = [];
+  const seen = new Set<string>();
+  for (const opt of path.options) {
+    for (const t of stepSubjects(store, opt, x)) {
+      const k = termKey(t);
+      if (!seen.has(k)) { seen.add(k); out.push(t); }
+    }
+  }
+  return out;
+}
+
+/** ALP with a visited set: cycle-safe transitive closure including the start
+ * node (zero-length step). */
+function alpForward(store: Store, path: PathExpr, start: Term): Term[] {
+  const visited = new Set<string>();
+  const out: Term[] = [];
+  const walk = (x: Term): void => {
+    const k = termKey(x);
+    if (visited.has(k)) return;
+    visited.add(k);
+    out.push(x);
+    for (const n of stepNeighbors(store, path, x)) walk(n);
+  };
+  walk(start);
+  return out;
+}
+
+function alpBackward(store: Store, path: PathExpr, start: Term): Term[] {
+  const visited = new Set<string>();
+  const out: Term[] = [];
+  const walk = (x: Term): void => {
+    const k = termKey(x);
+    if (visited.has(k)) return;
+    visited.add(k);
+    out.push(x);
+    for (const n of stepSubjects(store, path, x)) walk(n);
+  };
+  walk(start);
+  return out;
+}
+
+function graphNodes(store: Store): Term[] {
+  const seen = new Set<string>();
+  const out: Term[] = [];
+  for (const q of store.match()) {
+    for (const t of [q.s, q.o]) {
+      const k = termKey(t);
+      if (!seen.has(k)) { seen.add(k); out.push(t); }
+    }
+  }
+  return out;
+}
+
 function collectVars(group: Group): string[] {
   const out = new Set<string>();
   const walk = (elements: Group) => {
     for (const el of elements) {
       if (el.type === "bgp") for (const tp of el.triples) for (const t of [tp.s, tp.p, tp.o]) if (isVar(t)) out.add(t.name);
+      if (el.type === "path") for (const t of [el.s, el.o]) if (isVar(t)) out.add(t.name);
       if (el.type === "optional") walk(el.group);
       if (el.type === "union") for (const g of el.groups) walk(g);
       if (el.type === "values") for (const b of el.bindings) for (const k of Object.keys(b)) out.add(k);
       if (el.type === "subselect") {
         // only the projected variables of a subquery are in scope outside it
-        if (el.query.vars) for (const v of el.query.vars) out.add(v);
+        if (el.query.vars || el.query.selectExprs.length > 0) for (const v of projectionNames(el.query) ?? []) out.add(v);
         else walk(el.query.where);
       }
     }

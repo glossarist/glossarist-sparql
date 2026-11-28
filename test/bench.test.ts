@@ -1,4 +1,4 @@
-// Bench suite: 8 representative read queries over a deterministic ~5k-quad
+// Bench suite: 10 representative read queries over a deterministic ~5k-quad
 // fixture shaped like a glossarist concept register. Ceilings are deliberately
 // loose (CI-stable, ~50x observed local times); exact result counts assert
 // engine correctness so the benchmark cannot go vacuously green.
@@ -54,6 +54,11 @@ const QUERIES: { name: string; sparql: string; expected: number }[] = [
   // ids with prefix 42: "42" + "420".."429" → 11
   { name: "bind-regex", sparql: `SELECT ?c ?s WHERE { ?c gloss:identifier ?id . BIND (str(?id) AS ?s) . FILTER (regex(?s, "^42")) }`, expected: 11 },
   { name: "minus-superseded", sparql: `SELECT ?c WHERE { ?c a skos:Concept . MINUS { ?c gloss:status "superseded" . } }`, expected: CONCEPT_COUNT - 25 },
+  // aggregates: 475 valid + 25 superseded → 2 groups
+  { name: "aggregate-group-count", sparql: `SELECT ?status (COUNT(*) AS ?n) WHERE { ?c a skos:Concept . ?c gloss:status ?status } GROUP BY ?status`, expected: 2 },
+  // property paths: every concept reaches the scheme via skos:broader*,
+  // plus the scheme's zero-length self-row (501 distinct ?c rows)
+  { name: "path-zero-or-more", sparql: `SELECT ?c WHERE { ?c skos:broader* ?top . FILTER (str(?top) = "${SCHEME}") }`, expected: CONCEPT_COUNT + 1 },
 ];
 
 export function runBench(store: QuadStore = buildBenchStore()): BenchRow[] {
@@ -85,7 +90,7 @@ export function benchSummary(store: QuadStore = buildBenchStore()): string {
 }
 
 describe("bench suite (5k-quad fixture)", () => {
-  it("8 representative queries stay under loose ceilings and return exact counts", () => {
+  it("10 representative queries stay under loose ceilings and return exact counts", () => {
     const store = buildBenchStore();
     expect(store.size).toBe(5_000);
     const rows = runBench(store);
