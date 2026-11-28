@@ -518,7 +518,7 @@ function evalAggregatePhase(query: SelectQuery, solutions: Solution[], store: St
         let value: Term | null = null;
         try { value = evalExpr(cond.expr, mu, store, ctx); } catch { value = null; }
         if (value === null) {
-          parts.push(" unbound"); // distinct from any termKey
+          parts.push("\u0000unbound"); // distinct from any termKey
         } else {
           parts.push(termKey(value));
           if (cond.as) keyBindings[cond.as] = value;
