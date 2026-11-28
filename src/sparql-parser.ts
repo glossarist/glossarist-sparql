@@ -2,29 +2,50 @@
 // SELECT (DISTINCT) / ASK / CONSTRUCT; BGPs (a, prefixed names, literals);
 // OPTIONAL; UNION; VALUES; FILTER (comparisons, regex/lang/datatype/bound,
 // &&, ||, !); ORDER BY / LIMIT / OFFSET; PREFIX / BASE; subqueries;
-// BIND(expr AS ?var).
-// Deliberately out of scope v0: property paths, aggregates,
-// named graphs, SERVICE, UPDATE.
+// BIND(expr AS ?var); SELECT (expr AS ?var) projections; aggregates
+// (COUNT/SUM/MIN/MAX/AVG/SAMPLE/GROUP_CONCAT) with GROUP BY / HAVING;
+// property paths in predicate position: alternatives (p|q) and
+// ZeroOrMorePath (p*).
+// Deliberately out of scope v0: OneOrMorePath/ZeroOrOnePath, inverse and
+// sequence paths, named graphs, SERVICE, UPDATE.
 import { iri, blank, literal, isVar, type Term, type PatternTerm, type TriplePattern } from "./terms.js";
 
 export class SparqlSyntaxError extends Error {}
+
+export type AggregateFunc = "count" | "sum" | "min" | "max" | "avg" | "sample" | "group_concat";
 
 export type Expr =
   | { type: "or" | "and"; left: Expr; right: Expr }
   | { type: "not"; inner: Expr }
   | { type: "compare"; op: "=" | "!=" | "<" | ">" | "<=" | ">="; left: Expr; right: Expr }
   | { type: "call"; name: "regex" | "lang" | "datatype" | "bound" | "str"; args: Expr[] }
+  | { type: "aggregate"; func: AggregateFunc; distinct: boolean; arg: Expr | null; separator: string }
   | { type: "exists"; pattern: Group; negated: boolean }
   | { type: "term"; term: PatternTerm };
 
+/** One projected (expr AS ?var) item of a SELECT clause. */
+export interface SelectExpr { expr: Expr; name: string }
+/** One GROUP BY condition: a plain Var, or (Expression [AS ?var]). */
+export interface GroupCondition { expr: Expr; as?: string }
+/** One ORDER BY condition: a variable or a bracketted expression. */
+export type OrderItem = { kind: "var"; name: string; desc: boolean } | { kind: "expr"; expr: Expr; desc: boolean };
+
 export type Query =
-  | { form: "select"; distinct: boolean; vars: string[] | null; where: Group; order: { name: string; desc: boolean }[]; limit: number | null; offset: number }
+  | { form: "select"; distinct: boolean; vars: string[] | null; selectExprs: SelectExpr[]; groupBy: GroupCondition[]; having: Expr[]; where: Group; order: OrderItem[]; limit: number | null; offset: number }
   | { form: "ask"; where: Group }
   | { form: "construct"; template: TriplePattern[]; where: Group };
 export type SelectQuery = Extract<Query, { form: "select" }>;
 
+/** Property path expression (subset): a predicate IRI, alternatives of IRIs,
+ * or the zero-or-more closure of either. */
+export type PathExpr =
+  | { type: "iri"; iri: Term }
+  | { type: "alt"; options: PathExpr[] }
+  | { type: "zeroOrMore"; inner: PathExpr };
+
 export type GroupElement =
   | { type: "bgp"; triples: TriplePattern[] }
+  | { type: "path"; s: PatternTerm; path: PathExpr; o: PatternTerm }
   | { type: "optional"; group: Group }
   | { type: "union"; groups: Group[] }
   | { type: "values"; bindings: Record<string, Term | null>[] }
@@ -36,7 +57,9 @@ export type Group = GroupElement[];
 
 export type { TriplePattern };
 
-const RESERVED = new Set(["SELECT", "ASK", "CONSTRUCT", "WHERE", "DISTINCT", "OPTIONAL", "UNION", "FILTER", "ORDER", "BY", "ASC", "DESC", "LIMIT", "OFFSET", "PREFIX", "BASE", "REGEX", "LANG", "DATATYPE", "BOUND", "A", "VALUES", "TRUE", "FALSE", "STR"]);
+const RESERVED = new Set(["SELECT", "ASK", "CONSTRUCT", "WHERE", "DISTINCT", "OPTIONAL", "UNION", "FILTER", "ORDER", "BY", "ASC", "DESC", "LIMIT", "OFFSET", "PREFIX", "BASE", "REGEX", "LANG", "DATATYPE", "BOUND", "A", "VALUES", "TRUE", "FALSE", "STR", "GROUP", "HAVING", "SEPARATOR"]);
+
+const AGGREGATES = new Set(["COUNT", "SUM", "MIN", "MAX", "AVG", "SAMPLE", "GROUP_CONCAT"]);
 
 type Token =
   | { kind: "kw"; text: string }
@@ -89,6 +112,12 @@ export function tokenize(input: string): Token[] {
       let j = i + 2, out = "";
       while (j < input.length && nameChar(input[j])) { out += input[j]; j++; }
       toks.push({ kind: "bnode", text: out }); i = j; continue;
+    }
+    if (c === ":") {
+      // default-prefix prefixed name (":local" or bare ":" in PREFIX decls)
+      let j = i + 1, out = ":";
+      while (j < input.length && (nameChar(input[j]) || input[j] === ":")) { out += input[j]; j++; }
+      toks.push({ kind: "pname", text: out }); i = j; continue;
     }
     if (/[A-Za-z]/.test(c)) {
       let j = i, out = "";
@@ -144,14 +173,74 @@ function patternTerm(st: St): PatternTerm {
   return patternTermToken(st, next(st));
 }
 
-function parseTriplesSameSubject(st: St): TriplePattern[] {
-  const triples: TriplePattern[] = [];
+/** Parses one predicate position: a plain term (variable or IRI), or — in
+ * WHERE patterns — a property path expression (alternatives, zero-or-more). */
+type Verb = { kind: "term"; term: PatternTerm } | { kind: "path"; path: PathExpr };
+
+function parseVerb(st: St, allowPaths: boolean): Verb {
+  const t = peek(st)!;
+  if (allowPaths && t.kind === "punct" && t.text === "(") {
+    // parenthesized path group, e.g. (:p1|:p2)*
+    return { kind: "path", path: parsePathPrimary(st) };
+  }
+  const term = patternTermToken(st, next(st));
+  if (isVar(term) || !allowPaths) return { kind: "term", term };
+  // A plain predicate stays a plain term; a path only starts when a path
+  // operator (alternative or zero-or-more) follows the IRI.
+  const nt = peek(st);
+  if (!(nt?.kind === "punct" && (nt.text === "*" || nt.text === "|"))) return { kind: "term", term };
+  return { kind: "path", path: parsePathTail(st, { type: "iri", iri: term }) };
+}
+
+function parsePathTail(st: St, elt: PathExpr): PathExpr {
+  let path = elt;
+  for (;;) {
+    const t = peek(st);
+    if (t?.kind === "punct" && t.text === "*") {
+      next(st);
+      if (path.type === "zeroOrMore") throw new SparqlSyntaxError("nested zero-or-more paths are not supported");
+      path = { type: "zeroOrMore", inner: path };
+      continue;
+    }
+    if (t?.kind === "punct" && t.text === "|") {
+      next(st);
+      const right = parsePathPrimary(st);
+      const lefts = path.type === "alt" ? path.options : [path];
+      const rights = right.type === "alt" ? right.options : [right];
+      path = { type: "alt", options: [...lefts, ...rights] };
+      continue;
+    }
+    break;
+  }
+  return path;
+}
+
+function parsePathPrimary(st: St): PathExpr {
+  const t = peek(st)!;
+  if (t.kind === "punct" && t.text === "(") {
+    next(st);
+    const inner = parsePathPrimary(st);
+    punct(st, ")");
+    return parsePathTail(st, inner);
+  }
+  const term = patternTermToken(st, next(st));
+  if (isVar(term)) throw new SparqlSyntaxError("variables are not allowed inside a property path");
+  return parsePathTail(st, { type: "iri", iri: term });
+}
+
+/** Parses a triples block (one or more subjects) into group elements: a BGP
+ * for plain predicates, plus one path element per path predicate. */
+function parseTriplesSameSubject(st: St, allowPaths: boolean): GroupElement[] {
+  const elements: GroupElement[] = [];
+  let triples: TriplePattern[] = [];
+  const flush = () => { if (triples.length > 0) { elements.push({ type: "bgp", triples }); triples = []; } };
   const s = patternTerm(st);
   for (;;) {
-    const p = patternTerm(st);
+    const verb = parseVerb(st, allowPaths);
     for (;;) {
       const o = patternTerm(st);
-      triples.push({ s, p, o });
+      if (verb.kind === "term") triples.push({ s, p: verb.term, o });
+      else elements.push({ type: "path", s, path: verb.path, o });
       if (peek(st)?.kind === "punct" && peek(st)!.text === ",") { next(st); continue; }
       break;
     }
@@ -162,8 +251,9 @@ function parseTriplesSameSubject(st: St): TriplePattern[] {
     }
     break;
   }
+  flush();
   if (peek(st)?.kind === "punct" && peek(st)!.text === ".") next(st);
-  return triples;
+  return elements;
 }
 
 function parseGroup(st: St): Group {
@@ -221,8 +311,7 @@ function parseGroup(st: St): Group {
       continue;
     }
     // triples block (one or more subjects)
-    const triples = parseTriplesSameSubject(st);
-    group.push({ type: "bgp", triples });
+    group.push(...parseTriplesSameSubject(st, true));
   }
 }
 
@@ -268,6 +357,7 @@ function parseConstraint(st: St): Expr {
   if (t.kind === "punct" && t.text === "(") return parseBracketted(st);
   if (t.kind === "kw" && t.text === "EXISTS") { next(st); return parseExists(st, false); }
   if (t.kind === "kw" && t.text === "NOT") { next(st); eatKw(st, "EXISTS"); return parseExists(st, true); }
+  if (t.kind === "kw" && AGGREGATES.has(t.text.toUpperCase())) return parseAggregate(st);
   if (t.kind === "kw" && BUILTINS.has(t.text.toUpperCase())) return parseBuiltIn(st);
   throw new SparqlSyntaxError(`expected constraint, got ${t.text}`);
 }
@@ -292,12 +382,43 @@ function parseBuiltIn(st: St): Expr {
   return { type: "call", name, args };
 }
 
+/** Aggregate: COUNT([DISTINCT] (*|expr)), SUM/MIN/MAX/AVG/SAMPLE([DISTINCT] expr),
+ * GROUP_CONCAT([DISTINCT] expr [; SEPARATOR=str]). Default separator per
+ * SPARQL 1.1 §18.5.1.7 is U+0020. */
+function parseAggregate(st: St): Expr {
+  const raw = next(st).text.toUpperCase();
+  const func = (raw === "GROUP_CONCAT" ? "group_concat" : raw.toLowerCase()) as AggregateFunc;
+  punct(st, "(");
+  const distinct = isKw(st, "DISTINCT");
+  if (distinct) next(st);
+  let arg: Expr | null = null;
+  let separator = " ";
+  if (peek(st)?.kind === "punct" && peek(st)!.text === "*") {
+    next(st);
+    if (func !== "count") throw new SparqlSyntaxError(`* is only valid in COUNT(*)`);
+  } else {
+    arg = parseExpr(st);
+  }
+  if (peek(st)?.kind === "punct" && peek(st)!.text === ";") {
+    next(st);
+    eatKw(st, "SEPARATOR");
+    punct(st, "=");
+    const sep = next(st);
+    if (sep.kind !== "string") throw new SparqlSyntaxError("expected string after SEPARATOR=");
+    if (func !== "group_concat") throw new SparqlSyntaxError("SEPARATOR is only valid in GROUP_CONCAT");
+    separator = sep.text;
+  }
+  punct(st, ")");
+  return { type: "aggregate", func, distinct, arg, separator };
+}
+
 function parsePrimary(st: St): Expr {
   const t = peek(st)!;
   if (t.kind === "punct" && t.text === "(") return parseBracketted(st);
   if (t.kind === "punct" && t.text === "!") { next(st); return { type: "not", inner: parsePrimary(st) }; }
   if (t.kind === "kw" && t.text === "EXISTS") { next(st); return parseExists(st, false); }
   if (t.kind === "kw" && t.text === "NOT") { next(st); eatKw(st, "EXISTS"); return parseExists(st, true); }
+  if (t.kind === "kw" && AGGREGATES.has(t.text.toUpperCase())) return parseAggregate(st);
   if (t.kind === "kw" && BUILTINS.has(t.text.toUpperCase())) return parseBuiltIn(st);
   next(st);
   return { type: "term", term: patternTermToken(st, t) };
@@ -330,13 +451,54 @@ function parseOr(st: St): Expr {
 function parseExpr(st: St): Expr { return parseOr(st); }
 
 function parseSolutionModifier(st: St, q: Extract<Query, { form: "select" }>): void {
+  // GROUP BY GroupCondition+ — Var | (Expression [AS Var]) | BuiltInCall
+  if (isKw(st, "GROUP")) {
+    next(st);
+    eatKw(st, "BY");
+    for (;;) {
+      const t = peek(st);
+      if (!t) break;
+      if (t.kind === "var") { next(st); q.groupBy.push({ expr: { type: "term", term: { kind: "var", name: t.text } } }); continue; }
+      if (t.kind === "punct" && t.text === "(") {
+        next(st);
+        const expr = parseExpr(st);
+        let as: string | undefined;
+        if (isKw(st, "AS")) { next(st); const v = next(st); if (v.kind !== "var") throw new SparqlSyntaxError("expected variable after AS"); as = v.text; }
+        punct(st, ")");
+        q.groupBy.push({ expr, as });
+        continue;
+      }
+      if (t.kind === "kw" && BUILTINS.has(t.text.toUpperCase())) { q.groupBy.push({ expr: parseBuiltIn(st) }); continue; }
+      break;
+    }
+    if (q.groupBy.length === 0) throw new SparqlSyntaxError("expected group conditions after GROUP BY");
+  }
+  // HAVING Constraint+ (aggregates allowed inside)
+  if (isKw(st, "HAVING")) {
+    next(st);
+    for (;;) {
+      const t = peek(st);
+      if (!t) break;
+      if (t.kind === "punct" && t.text === "(") { q.having.push(parseConstraint(st)); continue; }
+      if (t.kind === "kw" && (AGGREGATES.has(t.text.toUpperCase()) || BUILTINS.has(t.text.toUpperCase()) || t.text === "EXISTS" || t.text === "NOT")) { q.having.push(parseConstraint(st)); continue; }
+      break;
+    }
+    if (q.having.length === 0) throw new SparqlSyntaxError("expected constraints after HAVING");
+  }
   if (isKw(st, "ORDER")) {
     next(st); eatKw(st, "BY");
     for (;;) {
       const t = peek(st);
       if (!t) break;
-      if (t.kind === "kw" && (t.text === "ASC" || t.text === "DESC")) { const desc = t.text === "DESC"; next(st); const v = next(st); if (v.kind !== "var") throw new SparqlSyntaxError("expected variable after ASC/DESC"); q.order.push({ name: v.text, desc }); continue; }
-      if (t.kind === "var") { next(st); q.order.push({ name: t.text, desc: false }); continue; }
+      if (t.kind === "kw" && (t.text === "ASC" || t.text === "DESC")) {
+        const desc = t.text === "DESC";
+        next(st);
+        if (peek(st)?.kind === "punct" && peek(st)!.text === "(") q.order.push({ kind: "expr", expr: parseBracketted(st), desc });
+        else { const v = next(st); if (v.kind !== "var") throw new SparqlSyntaxError("expected variable or (expression) after ASC/DESC"); q.order.push({ kind: "var", name: v.text, desc }); }
+        continue;
+      }
+      if (t.kind === "var") { next(st); q.order.push({ kind: "var", name: t.text, desc: false }); continue; }
+      if (t.kind === "punct" && t.text === "(") { q.order.push({ kind: "expr", expr: parseBracketted(st), desc: false }); continue; }
       break;
     }
   }
@@ -351,16 +513,36 @@ function parseSelectQuery(st: St): SelectQuery {
   const distinct = isKw(st, "DISTINCT");
   if (distinct) next(st);
   let vars: string[] | null = null;
+  const selectExprs: SelectExpr[] = [];
   if (peek(st)?.kind === "punct" && peek(st)!.text === "*") { next(st); }
   else {
     vars = [];
-    while (peek(st)?.kind === "var") vars.push(next(st).text);
-    if (vars.length === 0) throw new SparqlSyntaxError("expected variables or * after SELECT");
+    // SelectClause: ( Var | ( Expression AS Var ) )+ | '*'
+    for (;;) {
+      const t = peek(st);
+      if (!t) break;
+      if (t.kind === "var") { vars.push(next(st).text); continue; }
+      if (t.kind === "punct" && t.text === "(") {
+        next(st);
+        const expr = parseExpr(st);
+        eatKw(st, "AS");
+        const v = next(st);
+        if (v.kind !== "var") throw new SparqlSyntaxError("expected variable after AS");
+        punct(st, ")");
+        selectExprs.push({ expr, name: v.text });
+        continue;
+      }
+      break;
+    }
+    if (vars.length === 0 && selectExprs.length === 0) throw new SparqlSyntaxError("expected variables, (expr AS ?var), or * after SELECT");
   }
   if (isKw(st, "WHERE")) next(st);
   const where = parseGroup(st);
-  const q: SelectQuery = { form: "select", distinct, vars, where, order: [], limit: null, offset: 0 };
+  const q: SelectQuery = { form: "select", distinct, vars, selectExprs, groupBy: [], having: [], where, order: [], limit: null, offset: 0 };
   parseSolutionModifier(st, q);
+  if (q.vars === null && q.groupBy.length > 0) {
+    throw new SparqlSyntaxError("SELECT * is not allowed with GROUP BY"); // §16.1.1
+  }
   return q;
 }
 
@@ -414,6 +596,9 @@ export function parseConstructTemplate(st: St): TriplePattern[] {
     const t = peek(st);
     if (t?.kind === "punct" && t.text === "}") { next(st); return triples; }
     if (t?.kind === "punct" && t.text === ".") { next(st); continue; }
-    triples.push(...parseTriplesSameSubject(st));
+    for (const el of parseTriplesSameSubject(st, false)) {
+      if (el.type !== "bgp") throw new SparqlSyntaxError("property paths are not allowed in a CONSTRUCT template");
+      triples.push(...el.triples);
+    }
   }
 }
