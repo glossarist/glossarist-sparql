@@ -5,6 +5,8 @@ import { iri, literal, blank, type Term } from "../src/terms.js";
 import { readJsonld } from "../src/jsonld-reader.js";
 import { parseQuery } from "../src/sparql-parser.js";
 import { evaluate, SparqlTimeoutError } from "../src/sparql-evaluator.js";
+import { serializeTurtle } from "../src/turtle-writer.js";
+import { toJsonld } from "../src/jsonld-writer.js";
 
 const G = "https://www.glossarist.org/ontologies/";
 const SKOS = "http://www.w3.org/2004/02/skos/core#";
@@ -321,5 +323,117 @@ describe("SPARQL EXISTS / NOT EXISTS", () => {
     const r = evaluate(store, q as never) as { bindings: Record<string, Term>[] };
     expect(r.bindings).toHaveLength(1); // only concept 1 has an eng label and is not superseded
     expect((r.bindings[0].c as { value: string }).value).toBe(`${CONCEPT}1`);
+  });
+});
+
+describe("SPARQL DESCRIBE (simple DESCRIBE over the single default graph)", () => {
+  // ex:a --ex:related--> ex:b        ex:a also appears on the object side
+  // ex:a --ex:label--> "A"           (ex:c --ex:related--> ex:a)
+  // ex:b --ex:label--> "B"
+  // ex:d --ex:label--> "D" and ex:d --ex:related--> ex:d (self-referencing)
+  function makeDescribeStore(): QuadStore {
+    const st = new QuadStore();
+    const I = (v: string) => iri(v);
+    st.insert({ s: I("ex:a"), p: I("ex:related"), o: I("ex:b") });
+    st.insert({ s: I("ex:a"), p: I("ex:label"), o: literal("A") });
+    st.insert({ s: I("ex:b"), p: I("ex:label"), o: literal("B") });
+    st.insert({ s: I("ex:c"), p: I("ex:related"), o: I("ex:a") });
+    st.insert({ s: I("ex:d"), p: I("ex:related"), o: I("ex:d") });
+    st.insert({ s: I("ex:d"), p: I("ex:label"), o: literal("D") });
+    return st;
+  }
+  const st = makeDescribeStore();
+  const quadSet = (quads: { s: Term; p: Term; o: Term }[]) =>
+    new Set(quads.map((q) => `${q.s.value}|${q.p.value}|${(q.o as { value: string }).value}`));
+  const runDescribe = (query: string) => evaluate(st, parseQuery(query) as never) as { quads: { s: Term; p: Term; o: Term }[] };
+
+  it("DESCRIBE <iri> returns the symmetric closure: subject side + object side", () => {
+    const r = runDescribe(`DESCRIBE <ex:a>`);
+    expect(r.quads).toHaveLength(3);
+    expect(quadSet(r.quads)).toEqual(new Set([
+      "ex:a|ex:related|ex:b", // subject side
+      "ex:a|ex:label|A", // subject side
+      "ex:c|ex:related|ex:a", // object side
+    ]));
+  });
+
+  it("a self-referencing triple (term on both sides) is emitted once", () => {
+    const r = runDescribe(`DESCRIBE <ex:d>`);
+    expect(r.quads).toHaveLength(2);
+    expect(quadSet(r.quads)).toEqual(new Set([
+      "ex:d|ex:label|D",
+      "ex:d|ex:related|ex:d",
+    ]));
+  });
+
+  it("unknown resource yields an honest empty graph", () => {
+    const r = runDescribe(`DESCRIBE <ex:zzz>`);
+    expect(r.quads).toEqual([]);
+  });
+
+  it("DESCRIBE with WHERE: distinct bound values of the described var, closure union", () => {
+    const r = runDescribe(`DESCRIBE ?c WHERE { ?c <ex:label> "A" . }`);
+    expect(r.quads).toHaveLength(3); // ?c binds ex:a → a's symmetric closure
+    expect(quadSet(r.quads)).toEqual(new Set([
+      "ex:a|ex:related|ex:b",
+      "ex:a|ex:label|A",
+      "ex:c|ex:related|ex:a",
+    ]));
+  });
+
+  it("multiple described terms: closures union without duplicate triples", () => {
+    const r = runDescribe(`DESCRIBE <ex:a> <ex:b>`);
+    expect(r.quads).toHaveLength(4); // a's 3 + b's 1 — the shared (a related b) triple appears once
+    expect(quadSet(r.quads)).toEqual(new Set([
+      "ex:a|ex:related|ex:b",
+      "ex:a|ex:label|A",
+      "ex:c|ex:related|ex:a",
+      "ex:b|ex:label|B",
+    ]));
+  });
+
+  it("mixed IRI + WHERE-bound variable terms", () => {
+    const r = runDescribe(`DESCRIBE <ex:b> ?c WHERE { ?c <ex:label> "A" . }`);
+    expect(r.quads).toHaveLength(4); // b's closure + a's closure
+    expect(quadSet(r.quads)).toEqual(new Set([
+      "ex:a|ex:related|ex:b",
+      "ex:a|ex:label|A",
+      "ex:c|ex:related|ex:a",
+      "ex:b|ex:label|B",
+    ]));
+  });
+
+  it("DESCRIBE * describes every value bound by the WHERE clause", () => {
+    const r = runDescribe(`DESCRIBE * WHERE { ?c <ex:label> ?l . }`);
+    expect(r.quads).toHaveLength(6); // a (3) + b (1) + d (2)
+    expect(quadSet(r.quads)).toEqual(new Set([
+      "ex:a|ex:related|ex:b",
+      "ex:a|ex:label|A",
+      "ex:c|ex:related|ex:a",
+      "ex:b|ex:label|B",
+      "ex:d|ex:label|D",
+      "ex:d|ex:related|ex:d",
+    ]));
+  });
+
+  it("DESCRIBE ?var without WHERE is honestly empty (nothing binds the var)", () => {
+    const r = runDescribe(`DESCRIBE ?c`);
+    expect(r.quads).toEqual([]);
+  });
+
+  it("parser rejects DESCRIBE with neither a resource nor *", () => {
+    expect(() => parseQuery(`DESCRIBE WHERE { ?c <ex:label> "A" }`)).toThrow();
+    expect(() => parseQuery(`DESCRIBE`)).toThrow();
+  });
+
+  it("result serializes through the existing graph formats (turtle, JSON-LD)", () => {
+    const r = runDescribe(`DESCRIBE <ex:a>`);
+    const ttl = serializeTurtle(r.quads);
+    // the object-side triple is grouped under its own subject
+    expect(ttl).toContain("<ex:related> <ex:a>");
+    expect(ttl).toContain("<ex:label> \"A\"");
+    const doc = toJsonld(r.quads, { x: "ex:" });
+    const ids = (doc["@graph"] as { "@id": string }[]).map((n) => n["@id"]).sort();
+    expect(ids).toEqual(["x:a", "x:c"]);
   });
 });

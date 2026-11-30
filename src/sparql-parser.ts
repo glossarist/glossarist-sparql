@@ -1,5 +1,6 @@
 // SPARQL v0 subset: tokenizer -> recursive-descent parser -> AST.
-// SELECT (DISTINCT) / ASK / CONSTRUCT; BGPs (a, prefixed names, literals);
+// SELECT (DISTINCT) / ASK / CONSTRUCT / DESCRIBE (VarOrIri+ | '*', simple
+// DESCRIBE over the single default graph); BGPs (a, prefixed names, literals);
 // OPTIONAL; UNION; VALUES; FILTER (comparisons, regex/lang/datatype/bound,
 // &&, ||, !); ORDER BY / LIMIT / OFFSET; PREFIX / BASE; subqueries;
 // BIND(expr AS ?var); SELECT (expr AS ?var) projections; aggregates
@@ -11,7 +12,10 @@
 // (no following name) is a PathMod, a `?name` is a variable — same
 // disambiguation the spec grammar makes.
 // Deliberately out of scope v0: sequence paths (p/q), negated paths (!...),
-// named graphs, SERVICE, UPDATE.
+// named graphs, SERVICE, UPDATE; dataset selection (FROM/FROM NAMED) — DESCRIBE
+// is simple DESCRIBE over the default graph only (no dataset descriptions);
+// solution modifiers after CONSTRUCT/DESCRIBE (trailing LIMIT etc. are ignored,
+// the CONSTRUCT precedent).
 import { iri, blank, literal, isVar, type Term, type PatternTerm, type TriplePattern } from "./terms.js";
 
 export class SparqlSyntaxError extends Error {}
@@ -37,7 +41,10 @@ export type OrderItem = { kind: "var"; name: string; desc: boolean } | { kind: "
 export type Query =
   | { form: "select"; distinct: boolean; vars: string[] | null; selectExprs: SelectExpr[]; groupBy: GroupCondition[]; having: Expr[]; where: Group; order: OrderItem[]; limit: number | null; offset: number }
   | { form: "ask"; where: Group }
-  | { form: "construct"; template: TriplePattern[]; where: Group };
+  | { form: "construct"; template: TriplePattern[]; where: Group }
+  /** DESCRIBE (VarOrIri+ | '*') [WHERE Group]: `terms === null` is the '*'
+   * form, `where === null` is a bare describe (no WHERE clause). */
+  | { form: "describe"; terms: PatternTerm[] | null; where: Group | null };
 export type SelectQuery = Extract<Query, { form: "select" }>;
 
 /** Property path expression per SPARQL 1.1 §18.3: a predicate IRI, its inverse,
@@ -65,7 +72,7 @@ export type Group = GroupElement[];
 
 export type { TriplePattern };
 
-const RESERVED = new Set(["SELECT", "ASK", "CONSTRUCT", "WHERE", "DISTINCT", "OPTIONAL", "UNION", "FILTER", "ORDER", "BY", "ASC", "DESC", "LIMIT", "OFFSET", "PREFIX", "BASE", "REGEX", "LANG", "DATATYPE", "BOUND", "A", "VALUES", "TRUE", "FALSE", "STR", "GROUP", "HAVING", "SEPARATOR"]);
+const RESERVED = new Set(["SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "WHERE", "DISTINCT", "OPTIONAL", "UNION", "FILTER", "ORDER", "BY", "ASC", "DESC", "LIMIT", "OFFSET", "PREFIX", "BASE", "REGEX", "LANG", "DATATYPE", "BOUND", "A", "VALUES", "TRUE", "FALSE", "STR", "GROUP", "HAVING", "SEPARATOR"]);
 
 const AGGREGATES = new Set(["COUNT", "SUM", "MIN", "MAX", "AVG", "SAMPLE", "GROUP_CONCAT"]);
 
@@ -606,7 +613,7 @@ export function parseQuery(input: string): Query {
   if (isKw(st, "BASE")) { next(st); const t = next(st); if (t.kind !== "iri") throw new SparqlSyntaxError("expected base IRIREF"); st.base = t.text; }
 
   const form = next(st);
-  if (form.kind !== "kw") throw new SparqlSyntaxError("expected SELECT, ASK or CONSTRUCT");
+  if (form.kind !== "kw") throw new SparqlSyntaxError("expected SELECT, ASK, CONSTRUCT or DESCRIBE");
 
   if (form.text === "ASK") {
     if (isKw(st, "WHERE")) next(st);
@@ -619,6 +626,27 @@ export function parseQuery(input: string): Query {
     if (isKw(st, "WHERE")) next(st);
     const where = parseGroup(st);
     return { form: "construct", template, where };
+  }
+
+  if (form.text === "DESCRIBE") {
+    // DescribeQuery := 'DESCRIBE' (VarOrIri+ | '*') DatasetClause* WhereClause?
+    // — DatasetClause is out of scope (single-graph store), so VarOrIri+ |
+    // '*' followed by an optional WHERE group is the accepted surface.
+    let terms: PatternTerm[] | null = null;
+    if (peek(st)?.kind === "punct" && peek(st)!.text === "*") next(st);
+    else {
+      terms = [];
+      for (;;) {
+        const t = peek(st);
+        if (!t || !(t.kind === "var" || t.kind === "iri" || t.kind === "pname")) break;
+        terms.push(patternTermToken(st, t)); // VarOrIri: a variable or an IRI (plain/prefixed)
+        next(st);
+      }
+      if (terms.length === 0) throw new SparqlSyntaxError("expected resource (IRI or variable) or * after DESCRIBE");
+    }
+    let where: Group | null = null;
+    if (isKw(st, "WHERE")) { next(st); where = parseGroup(st); }
+    return { form: "describe", terms, where };
   }
 
   if (form.text !== "SELECT") throw new SparqlSyntaxError(`unsupported form: ${form.text}`);
