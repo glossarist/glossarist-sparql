@@ -3,7 +3,8 @@
 // Guards: wall-clock deadline + query cost ceiling (solution blow-up cap).
 // Aggregation (GROUP BY / HAVING / aggregates in the SELECT projection) runs
 // after the BGP-level solution ceiling; property paths (alternatives,
-// zero-or-more) evaluate with ALP cycle protection.
+// inverse, zero-or-more / one-or-more / zero-or-one) evaluate with ALP cycle
+// protection.
 import type { Query, SelectQuery, Group, GroupElement, Expr, PathExpr, OrderItem } from "./sparql-parser.js";
 import { isVar, termKey, literal, iri, type Term, type PatternTerm, type TriplePattern, type Quad } from "./terms.js";
 
@@ -678,8 +679,9 @@ function intLiteral(n: number): Term {
 
 // ---- property paths (SPARQL 1.1 §9, §18.4) ---------------------------------
 
-/** Evaluates a path element: plain IRI (single match), alternatives (§18.4
- * Union semantics), or ZeroOrMorePath (distinct reachable nodes, ALP). */
+/** Evaluates a path element: plain IRI (single match) or a composed path
+ * expression (alternatives §18.4 Union semantics, inverse, ZeroOrMorePath /
+ * OneOrMorePath / ZeroOrOnePath with ALP cycle protection). */
 function evalPathPattern(store: Store, el: Extract<GroupElement, { type: "path" }>, input: Solution[], ctx: EvalCtx): Solution[] {
   const out: Solution[] = [];
   for (const solution of input) {
@@ -687,50 +689,26 @@ function evalPathPattern(store: Store, el: Extract<GroupElement, { type: "path" 
     const o = substitute(el.o, solution);
     const sName = isVar(el.s) ? el.s.name : null;
     const oName = isVar(el.o) ? el.o.name : null;
-    if (el.path.type === "iri") {
-      for (const quad of store.match(s ?? undefined, el.path.iri, o ?? undefined)) {
-        const ext = { ...solution };
-        if (s === null && sName) ext[sName] = quad.s;
-        if (o === null && oName) ext[oName] = quad.o;
-        out.push(ext);
-        ctx.check(out.length);
-      }
-      continue;
-    }
-    if (el.path.type === "alt") {
-      for (const option of el.path.options) {
-        if (option.type !== "iri") continue; // parse-time guarantees IRIs, defensive
-        for (const quad of store.match(s ?? undefined, option.iri, o ?? undefined)) {
-          const ext = { ...solution };
-          if (s === null && sName) ext[sName] = quad.s;
-          if (o === null && oName) ext[oName] = quad.o;
-          out.push(ext);
-          ctx.check(out.length);
-        }
-      }
-      continue;
-    }
-    // ZeroOrMorePath: distinct nodes reachable from one endpoint (ALP),
-    // including the zero-length endpoint itself (§18.4). The step path is
-    // the operator's inner expression (iri or an alternative).
-    const step = el.path.inner;
     if (s !== null && o === null) {
-      for (const n of alpForward(store, step, s)) {
+      for (const n of evalPathNodes(store, el.path, s)) {
         out.push({ ...solution, [oName as string]: n });
         ctx.check(out.length);
       }
     } else if (s === null && o !== null) {
-      for (const n of alpBackward(store, step, o)) {
+      for (const n of evalPathNodesBackward(store, el.path, o)) {
         out.push({ ...solution, [sName as string]: n });
         ctx.check(out.length);
       }
     } else if (s !== null && o !== null) {
-      const reachable = termKey(s) === termKey(o) || alpForward(store, step, s).some((n) => termKey(n) === termKey(o));
-      if (reachable) { out.push({ ...solution }); ctx.check(out.length); }
+      // existence test — zero-length steps fall out of evalPathNodes per form
+      if (evalPathNodes(store, el.path, s).some((n) => termKey(n) === termKey(o))) {
+        out.push({ ...solution });
+        ctx.check(out.length);
+      }
     } else {
-      // both unbound: every pair of nodes connected by the reflexive closure
+      // both unbound: every distinct node pair connected by the path
       for (const t of graphNodes(store)) {
-        for (const n of alpForward(store, step, t)) {
+        for (const n of evalPathNodes(store, el.path, t)) {
           out.push({ ...solution, [sName as string]: t, [oName as string]: n });
           ctx.check(out.length);
         }
@@ -740,38 +718,77 @@ function evalPathPattern(store: Store, el: Extract<GroupElement, { type: "path" 
   return out;
 }
 
-/** One forward step eval(x, path): objects of (x, path, ?), alt = union. */
-function stepNeighbors(store: Store, path: PathExpr, x: Term): Term[] {
-  if (path.type === "iri") return store.match(x, path.iri, undefined).map((q) => q.o);
-  if (path.type === "zeroOrMore") throw new Error("nested zero-or-more paths are not supported"); // rejected at parse time
-  const out: Term[] = [];
-  const seen = new Set<string>();
-  for (const opt of path.options) {
-    for (const t of stepNeighbors(store, opt, x)) {
-      const k = termKey(t);
-      if (!seen.has(k)) { seen.add(k); out.push(t); }
+/** eval(x, path): the set of nodes y with (x, path, y) — §18.4, set semantics
+ * (each distinct node once). Doubles as the single-step function of the ALP
+ * closures below, so any composed form nests inside any other. */
+function evalPathNodes(store: Store, path: PathExpr, x: Term): Term[] {
+  switch (path.type) {
+    case "iri":
+      return store.match(x, path.iri, undefined).map((q) => q.o);
+    case "inverse":
+      return evalPathNodesBackward(store, path.inner, x);
+    case "alt": {
+      const out: Term[] = [];
+      const seen = new Set<string>();
+      for (const opt of path.options) {
+        for (const t of evalPathNodes(store, opt, x)) {
+          const k = termKey(t);
+          if (!seen.has(k)) { seen.add(k); out.push(t); }
+        }
+      }
+      return out;
     }
+    case "zeroOrMore":
+      return alpForward(store, path.inner, x);
+    case "oneOrMore":
+      return oneOrMoreForward(store, path.inner, x);
+    case "zeroOrOne":
+      return distinctTerms([x, ...evalPathNodes(store, path.inner, x)]);
   }
-  return out;
 }
 
-function stepSubjects(store: Store, path: PathExpr, x: Term): Term[] {
-  if (path.type === "iri") return store.match(undefined, path.iri, x).map((q) => q.s);
-  if (path.type === "zeroOrMore") throw new Error("nested zero-or-more paths are not supported"); // rejected at parse time
-  const out: Term[] = [];
-  const seen = new Set<string>();
-  for (const opt of path.options) {
-    for (const t of stepSubjects(store, opt, x)) {
-      const k = termKey(t);
-      if (!seen.has(k)) { seen.add(k); out.push(t); }
+/** eval⁻¹(x, path): the set of nodes y with (y, path, x) — mirror of
+ * evalPathNodes used by inverse() and bound-object evaluation. */
+function evalPathNodesBackward(store: Store, path: PathExpr, x: Term): Term[] {
+  switch (path.type) {
+    case "iri":
+      return store.match(undefined, path.iri, x).map((q) => q.s);
+    case "inverse":
+      return evalPathNodes(store, path.inner, x);
+    case "alt": {
+      const out: Term[] = [];
+      const seen = new Set<string>();
+      for (const opt of path.options) {
+        for (const t of evalPathNodesBackward(store, opt, x)) {
+          const k = termKey(t);
+          if (!seen.has(k)) { seen.add(k); out.push(t); }
+        }
+      }
+      return out;
     }
+    case "zeroOrMore":
+      return alpBackward(store, path.inner, x);
+    case "oneOrMore":
+      return oneOrMoreBackward(store, path.inner, x);
+    case "zeroOrOne":
+      return distinctTerms([x, ...evalPathNodesBackward(store, path.inner, x)]);
+  }
+}
+
+function distinctTerms(terms: Term[]): Term[] {
+  const seen = new Set<string>();
+  const out: Term[] = [];
+  for (const t of terms) {
+    const k = termKey(t);
+    if (!seen.has(k)) { seen.add(k); out.push(t); }
   }
   return out;
 }
 
 /** ALP with a visited set: cycle-safe transitive closure including the start
- * node (zero-length step). */
-function alpForward(store: Store, path: PathExpr, start: Term): Term[] {
+ * node (the zero-length step of ZeroOrMorePath). The step function is
+ * evalPathNodes over the operator's inner expression — any composed form. */
+function alpForward(store: Store, inner: PathExpr, start: Term): Term[] {
   const visited = new Set<string>();
   const out: Term[] = [];
   const walk = (x: Term): void => {
@@ -779,13 +796,13 @@ function alpForward(store: Store, path: PathExpr, start: Term): Term[] {
     if (visited.has(k)) return;
     visited.add(k);
     out.push(x);
-    for (const n of stepNeighbors(store, path, x)) walk(n);
+    for (const n of evalPathNodes(store, inner, x)) walk(n);
   };
   walk(start);
   return out;
 }
 
-function alpBackward(store: Store, path: PathExpr, start: Term): Term[] {
+function alpBackward(store: Store, inner: PathExpr, start: Term): Term[] {
   const visited = new Set<string>();
   const out: Term[] = [];
   const walk = (x: Term): void => {
@@ -793,9 +810,40 @@ function alpBackward(store: Store, path: PathExpr, start: Term): Term[] {
     if (visited.has(k)) return;
     visited.add(k);
     out.push(x);
-    for (const n of stepSubjects(store, path, x)) walk(n);
+    for (const n of evalPathNodesBackward(store, inner, x)) walk(n);
   };
   walk(start);
+  return out;
+}
+
+/** OneOrMorePath: the ≥1-hop reachable set — ALP seeded with the first-step
+ * neighbors only, so the start node appears exactly when a cycle or loop
+ * reaches it in one or more hops (§18.4). Cycle-safe. */
+function oneOrMoreForward(store: Store, inner: PathExpr, start: Term): Term[] {
+  const visited = new Set<string>();
+  const out: Term[] = [];
+  const walk = (x: Term): void => {
+    const k = termKey(x);
+    if (visited.has(k)) return;
+    visited.add(k);
+    out.push(x);
+    for (const n of evalPathNodes(store, inner, x)) walk(n);
+  };
+  for (const first of evalPathNodes(store, inner, start)) walk(first);
+  return out;
+}
+
+function oneOrMoreBackward(store: Store, inner: PathExpr, start: Term): Term[] {
+  const visited = new Set<string>();
+  const out: Term[] = [];
+  const walk = (x: Term): void => {
+    const k = termKey(x);
+    if (visited.has(k)) return;
+    visited.add(k);
+    out.push(x);
+    for (const n of evalPathNodesBackward(store, inner, x)) walk(n);
+  };
+  for (const first of evalPathNodesBackward(store, inner, start)) walk(first);
   return out;
 }
 

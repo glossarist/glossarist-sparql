@@ -4,10 +4,14 @@
 // &&, ||, !); ORDER BY / LIMIT / OFFSET; PREFIX / BASE; subqueries;
 // BIND(expr AS ?var); SELECT (expr AS ?var) projections; aggregates
 // (COUNT/SUM/MIN/MAX/AVG/SAMPLE/GROUP_CONCAT) with GROUP BY / HAVING;
-// property paths in predicate position: alternatives (p|q) and
-// ZeroOrMorePath (p*).
-// Deliberately out of scope v0: OneOrMorePath/ZeroOrOnePath, inverse and
-// sequence paths, named graphs, SERVICE, UPDATE.
+// property paths in predicate position per the SPARQL 1.1 Path grammar:
+// PathAlternative (`|`, binds loosest) over PathEltOrInverse — inverse (`^elt`)
+// and the postfix mods ZeroOrMorePath (`elt*`), OneOrMorePath (`elt+`),
+// ZeroOrOnePath (`elt?`); `^` and the mods bind tighter than `|`. A bare `?`
+// (no following name) is a PathMod, a `?name` is a variable — same
+// disambiguation the spec grammar makes.
+// Deliberately out of scope v0: sequence paths (p/q), negated paths (!...),
+// named graphs, SERVICE, UPDATE.
 import { iri, blank, literal, isVar, type Term, type PatternTerm, type TriplePattern } from "./terms.js";
 
 export class SparqlSyntaxError extends Error {}
@@ -36,12 +40,16 @@ export type Query =
   | { form: "construct"; template: TriplePattern[]; where: Group };
 export type SelectQuery = Extract<Query, { form: "select" }>;
 
-/** Property path expression (subset): a predicate IRI, alternatives of IRIs,
- * or the zero-or-more closure of either. */
+/** Property path expression per SPARQL 1.1 §18.3: a predicate IRI, its inverse,
+ * alternatives of path expressions, and the zero-or-more / one-or-more /
+ * zero-or-one closure of any of those. */
 export type PathExpr =
   | { type: "iri"; iri: Term }
   | { type: "alt"; options: PathExpr[] }
-  | { type: "zeroOrMore"; inner: PathExpr };
+  | { type: "inverse"; inner: PathExpr }
+  | { type: "zeroOrMore"; inner: PathExpr }
+  | { type: "oneOrMore"; inner: PathExpr }
+  | { type: "zeroOrOne"; inner: PathExpr };
 
 export type GroupElement =
   | { type: "bgp"; triples: TriplePattern[] }
@@ -101,6 +109,10 @@ export function tokenize(input: string): Token[] {
     if (c === "$" || c === "?") {
       let j = i + 1, out = "";
       while (j < input.length && /[A-Za-z0-9_]/.test(input[j])) { out += input[j]; j++; }
+      // Bare `?`/`$` with no variable name is not a Var: `elt?` is the
+      // ZeroOrOnePath PathMod (the spec grammar separates Var from PathMod the
+      // same way — a Var requires a VARNAME after the sigil).
+      if (out.length === 0) { toks.push({ kind: "punct", text: c }); i++; continue; }
       toks.push({ kind: "var", text: out }); i = j; continue;
     }
     if (c === "<") {
@@ -174,37 +186,35 @@ function patternTerm(st: St): PatternTerm {
 }
 
 /** Parses one predicate position: a plain term (variable or IRI), or — in
- * WHERE patterns — a property path expression (alternatives, zero-or-more). */
+ * WHERE patterns — a property path expression (SPARQL 1.1 Path). */
 type Verb = { kind: "term"; term: PatternTerm } | { kind: "path"; path: PathExpr };
 
 function parseVerb(st: St, allowPaths: boolean): Verb {
   const t = peek(st)!;
-  if (allowPaths && t.kind === "punct" && t.text === "(") {
-    // parenthesized path group, e.g. (:p1|:p2)*
-    return { kind: "path", path: parsePathPrimary(st) };
+  if (allowPaths && t.kind === "punct" && (t.text === "(" || t.text === "^")) {
+    // PathEltOrInverse in verb position: parenthesized group or `^elt`.
+    return { kind: "path", path: parsePathAlternative(st) };
   }
   const term = patternTermToken(st, next(st));
   if (isVar(term) || !allowPaths) return { kind: "term", term };
   // A plain predicate stays a plain term; a path only starts when a path
-  // operator (alternative or zero-or-more) follows the IRI.
+  // operator (alternative, inverse-following, or a postfix mod) follows the IRI.
   const nt = peek(st);
-  if (!(nt?.kind === "punct" && (nt.text === "*" || nt.text === "|"))) return { kind: "term", term };
-  return { kind: "path", path: parsePathTail(st, { type: "iri", iri: term }) };
+  const startsPath = !!nt && nt.kind === "punct" && (nt.text === "*" || nt.text === "+" || nt.text === "?" || nt.text === "|" || nt.text === "/");
+  if (!startsPath) return { kind: "term", term };
+  return { kind: "path", path: parsePathAlternative(st, parsePathElt(st, { type: "iri", iri: term })) };
 }
 
-function parsePathTail(st: St, elt: PathExpr): PathExpr {
-  let path = elt;
+/** PathAlternative: PathSequence ('|' PathSequence)* — `|` binds loosest.
+ * Chains of alternatives flatten into one `alt` node. (PathSequence reduces to
+ * PathEltOrInverse here: sequence paths (`/`) are not supported.) */
+function parsePathAlternative(st: St, first?: PathExpr): PathExpr {
+  let path = first ?? parsePathEltOrInverse(st);
   for (;;) {
     const t = peek(st);
-    if (t?.kind === "punct" && t.text === "*") {
-      next(st);
-      if (path.type === "zeroOrMore") throw new SparqlSyntaxError("nested zero-or-more paths are not supported");
-      path = { type: "zeroOrMore", inner: path };
-      continue;
-    }
     if (t?.kind === "punct" && t.text === "|") {
       next(st);
-      const right = parsePathPrimary(st);
+      const right = parsePathEltOrInverse(st);
       const lefts = path.type === "alt" ? path.options : [path];
       const rights = right.type === "alt" ? right.options : [right];
       path = { type: "alt", options: [...lefts, ...rights] };
@@ -212,20 +222,46 @@ function parsePathTail(st: St, elt: PathExpr): PathExpr {
     }
     break;
   }
+  if (peek(st)?.kind === "punct" && peek(st)!.text === "/") throw new SparqlSyntaxError("sequence paths (p/q) are not supported");
   return path;
 }
 
+/** PathEltOrInverse: PathElt | '^' PathElt. The inverse binds tighter than `|`:
+ * `^p1|p2` parses as (^p1)|p2. */
+function parsePathEltOrInverse(st: St): PathExpr {
+  if (peek(st)?.kind === "punct" && peek(st)!.text === "^") {
+    next(st);
+    return { type: "inverse", inner: parsePathElt(st) };
+  }
+  return parsePathElt(st);
+}
+
+/** PathElt: PathPrimary PathMod? — at most one postfix mod; a second one is a
+ * syntax error just as in the grammar (`p**` is invalid; `(p*)*` is legal and
+ * parsed via the parenthesized primary). */
+function parsePathElt(st: St, primary?: PathExpr): PathExpr {
+  const prim = primary ?? parsePathPrimary(st);
+  const t = peek(st);
+  if (!t || t.kind !== "punct") return prim;
+  if (t.text === "*") { next(st); return { type: "zeroOrMore", inner: prim }; }
+  if (t.text === "+") { next(st); return { type: "oneOrMore", inner: prim }; }
+  if (t.text === "?") { next(st); return { type: "zeroOrOne", inner: prim }; }
+  return prim;
+}
+
+/** PathPrimary: iri | 'a' | '(' Path ')' — negated forms (!...) unsupported. */
 function parsePathPrimary(st: St): PathExpr {
   const t = peek(st)!;
   if (t.kind === "punct" && t.text === "(") {
     next(st);
-    const inner = parsePathPrimary(st);
+    const inner = parsePathAlternative(st);
     punct(st, ")");
-    return parsePathTail(st, inner);
+    return inner;
   }
   const term = patternTermToken(st, next(st));
   if (isVar(term)) throw new SparqlSyntaxError("variables are not allowed inside a property path");
-  return parsePathTail(st, { type: "iri", iri: term });
+  if (term.kind !== "iri") throw new SparqlSyntaxError(`invalid property path element: ${term.kind}`);
+  return { type: "iri", iri: term };
 }
 
 /** Parses a triples block (one or more subjects) into group elements: a BGP
