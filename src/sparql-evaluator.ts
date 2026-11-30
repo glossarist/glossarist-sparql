@@ -4,7 +4,8 @@
 // Aggregation (GROUP BY / HAVING / aggregates in the SELECT projection) runs
 // after the BGP-level solution ceiling; property paths (alternatives,
 // inverse, zero-or-more / one-or-more / zero-or-one) evaluate with ALP cycle
-// protection.
+// protection. DESCRIBE is simple DESCRIBE (§16.2): the symmetric closure of
+// each described term over the single default graph — no dataset descriptions.
 import type { Query, SelectQuery, Group, GroupElement, Expr, PathExpr, OrderItem } from "./sparql-parser.js";
 import { isVar, termKey, literal, iri, type Term, type PatternTerm, type TriplePattern, type Quad } from "./terms.js";
 
@@ -406,8 +407,11 @@ function stripHidden(solution: Solution): Solution {
 
 export interface SelectResult { vars: string[]; bindings: Solution[] }
 export interface ConstructResult { quads: Quad[] }
+/** Graph result of DESCRIBE — the same CONSTRUCT-like shape, so the endpoint's
+ * graph serialization path (turtle) applies unchanged. */
+export interface DescribeResult { quads: Quad[] }
 
-export function evaluate(store: { match(s?: Term, p?: Term, o?: Term): Quad[]; size: number }, query: Query, opts: EvalOptions = {}): SelectResult | boolean | ConstructResult {
+export function evaluate(store: { match(s?: Term, p?: Term, o?: Term): Quad[]; size: number }, query: Query, opts: EvalOptions = {}): SelectResult | boolean | ConstructResult | DescribeResult {
   const ctx = new EvalCtx(opts.deadlineMs ?? Date.now() + 5_000, opts.maxSolutions ?? MAX_SOLUTIONS_DEFAULT);
   const input: Solution[] = [{}];
 
@@ -431,6 +435,37 @@ export function evaluate(store: { match(s?: Term, p?: Term, o?: Term): Quad[]; s
         if (seen.has(key)) continue;
         seen.add(key);
         quads.push(quad);
+      }
+      ctx.check(quads.length);
+    }
+    return { quads };
+  }
+
+  if (query.form === "describe") {
+    // Simple DESCRIBE (SPARQL 1.1 §16.2) over the single default graph: with a
+    // WHERE clause it is evaluated first and the described terms are the
+    // distinct values of the described variables (plus any IRIs given
+    // verbatim); without one, only the verbatim IRIs. The result is the
+    // symmetric closure of each term — every triple where it is the subject
+    // plus every triple where it is the object. Unknown resources honestly
+    // yield an empty graph. No dataset descriptions; FROM stays unsupported.
+    const solutions = query.where ? evalGroup(query.where, store, input, ctx) : input;
+    const described = new Map<string, Term>();
+    for (const solution of solutions) {
+      const terms = query.terms === null
+        ? Object.values(solution) // DESCRIBE *: every bound value
+        : query.terms.map((pt) => (isVar(pt) ? solution[pt.name] ?? null : pt));
+      for (const t of terms) if (t) described.set(termKey(t), t);
+      ctx.check(described.size);
+    }
+    const quads: Quad[] = [];
+    const seen = new Set<string>();
+    for (const t of described.values()) {
+      for (const q of [...store.match(t, undefined, undefined), ...store.match(undefined, undefined, t)]) {
+        const key = `${termKey(q.s)}|${termKey(q.p)}|${termKey(q.o)}`;
+        if (seen.has(key)) continue; // a triple matching on both sides is emitted once
+        seen.add(key);
+        quads.push(q);
       }
       ctx.check(quads.length);
     }
