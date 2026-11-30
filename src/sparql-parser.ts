@@ -15,7 +15,10 @@
 // named graphs, SERVICE, UPDATE; dataset selection (FROM/FROM NAMED) — DESCRIBE
 // is simple DESCRIBE over the default graph only (no dataset descriptions);
 // solution modifiers after CONSTRUCT/DESCRIBE (trailing LIMIT etc. are ignored,
-// the CONSTRUCT precedent).
+// the CONSTRUCT precedent). Known-unsupported features fail with explicit
+// errors naming the feature (see noDatasetClause / parseGroup / parseVerb): the
+// store is single-graph, so FROM/FROM NAMED and GRAPH point at the tracked
+// multi-graph redesign, SERVICE and negated paths simply say "not supported".
 import { iri, blank, literal, isVar, type Term, type PatternTerm, type TriplePattern } from "./terms.js";
 
 export class SparqlSyntaxError extends Error {}
@@ -169,6 +172,18 @@ function eatKw(st: St, word: string): void { if (!isKw(st, word)) throw new Spar
 function next(st: St): Token { const t = st.toks[st.i++]; if (!t) throw new SparqlSyntaxError("unexpected end of query"); return t; }
 function punct(st: St, p: string): void { const t = next(st); if (t.kind !== "punct" || t.text !== p) throw new SparqlSyntaxError(`expected "${p}", got ${t.text}`); }
 
+/** Rejects a DatasetClause (`FROM` / `FROM NAMED` iri) at one of the grammatical
+ * positions where the SPARQL grammar allows it before WHERE — SELECT/ASK/
+ * CONSTRUCT/DESCRIBE and in-group subqueries. The store is single-graph (named
+ * graphs in v1), so an honest "not supported" naming the feature beats the
+ * generic `expected "{", got FROM` — and DESCRIBE's loose term scan would
+ * otherwise silently drop the clause. Keywords are case-insensitive per the
+ * spec. */
+function noDatasetClause(st: St): void {
+  const t = peek(st);
+  if (t?.kind === "kw" && t.text.toUpperCase() === "FROM") throw new SparqlSyntaxError("FROM/FROM NAMED not supported: single-graph store (multi-graph redesign tracked)");
+}
+
 function resolvePname(st: St, pname: string): string {
   const colon = pname.indexOf(":");
   const ns = st.prefixes[pname.slice(0, colon)];
@@ -202,6 +217,9 @@ function parseVerb(st: St, allowPaths: boolean): Verb {
     // PathEltOrInverse in verb position: parenthesized group or `^elt`.
     return { kind: "path", path: parsePathAlternative(st) };
   }
+  // `!` in verb position can only start a NegatedPropertySet — deliberately out
+  // of scope v0 (mirrors the sequence-path rejection).
+  if (allowPaths && t.kind === "punct" && t.text === "!") throw new SparqlSyntaxError("negated property paths (!elt) are not supported");
   const term = patternTermToken(st, next(st));
   if (isVar(term) || !allowPaths) return { kind: "term", term };
   // A plain predicate stays a plain term; a path only starts when a path
@@ -265,6 +283,7 @@ function parsePathPrimary(st: St): PathExpr {
     punct(st, ")");
     return inner;
   }
+  if (t.kind === "punct" && t.text === "!") throw new SparqlSyntaxError("negated property paths (!elt) are not supported");
   const term = patternTermToken(st, next(st));
   if (isVar(term)) throw new SparqlSyntaxError("variables are not allowed inside a property path");
   if (term.kind !== "iri") throw new SparqlSyntaxError(`invalid property path element: ${term.kind}`);
@@ -352,6 +371,15 @@ function parseGroup(st: St): Group {
       next(st);
       group.push(parseValues(st));
       continue;
+    }
+    // Known-unsupported graph patterns, rejected explicitly instead of falling
+    // through to the generic "unexpected token in pattern" (keywords are
+    // case-insensitive per the spec; neither word is ever a valid term here).
+    if (t.kind === "kw" && t.text.toUpperCase() === "GRAPH") {
+      throw new SparqlSyntaxError("GRAPH not supported: single-graph store (multi-graph redesign tracked)");
+    }
+    if (t.kind === "kw" && t.text.toUpperCase() === "SERVICE") {
+      throw new SparqlSyntaxError("SERVICE not supported");
     }
     // triples block (one or more subjects)
     group.push(...parseTriplesSameSubject(st, true));
@@ -579,6 +607,7 @@ function parseSelectQuery(st: St): SelectQuery {
     }
     if (vars.length === 0 && selectExprs.length === 0) throw new SparqlSyntaxError("expected variables, (expr AS ?var), or * after SELECT");
   }
+  noDatasetClause(st);
   if (isKw(st, "WHERE")) next(st);
   const where = parseGroup(st);
   const q: SelectQuery = { form: "select", distinct, vars, selectExprs, groupBy: [], having: [], where, order: [], limit: null, offset: 0 };
@@ -616,6 +645,7 @@ export function parseQuery(input: string): Query {
   if (form.kind !== "kw") throw new SparqlSyntaxError("expected SELECT, ASK, CONSTRUCT or DESCRIBE");
 
   if (form.text === "ASK") {
+    noDatasetClause(st);
     if (isKw(st, "WHERE")) next(st);
     const where = parseGroup(st);
     return { form: "ask", where };
@@ -623,6 +653,7 @@ export function parseQuery(input: string): Query {
 
   if (form.text === "CONSTRUCT") {
     const template = parseConstructTemplate(st);
+    noDatasetClause(st);
     if (isKw(st, "WHERE")) next(st);
     const where = parseGroup(st);
     return { form: "construct", template, where };
@@ -644,6 +675,9 @@ export function parseQuery(input: string): Query {
       }
       if (terms.length === 0) throw new SparqlSyntaxError("expected resource (IRI or variable) or * after DESCRIBE");
     }
+    // The DatasetClause* position is rejected explicitly; without this check the
+    // clause would be silently dropped (where === null, trailing tokens unparsed).
+    noDatasetClause(st);
     let where: Group | null = null;
     if (isKw(st, "WHERE")) { next(st); where = parseGroup(st); }
     return { form: "describe", terms, where };
