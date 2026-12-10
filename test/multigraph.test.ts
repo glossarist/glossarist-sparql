@@ -64,7 +64,7 @@ describe("store: named graphs", () => {
     const st = storeWithGraphs();
     const quads = st.match(undefined, undefined, undefined, iri(G2));
     expect(quads).toHaveLength(1);
-    expect(quads[0].g?.value).toBe(G2);
+    expect(quads[0].g && quads[0].g.value).toBe(G2);
   });
 });
 
@@ -76,9 +76,9 @@ describe("parser: dataset clauses and GRAPH", () => {
 
   it("parses GRAPH with a bound IRI and with a variable", () => {
     const bound = parseQuery(`SELECT * WHERE { GRAPH <${G1}> { ?s ?p ?o } }`);
-    expect(bound.where.some((el: { type: string }) => el.type === "graph")).toBe(true);
+    expect(bound.where!.some((el: { type: string }) => el.type === "graph")).toBe(true);
     const variable = parseQuery(`SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }`);
-    expect(variable.where.some((el: { type: string }) => el.type === "graph")).toBe(true);
+    expect(variable.where!.some((el: { type: string }) => el.type === "graph")).toBe(true);
   });
 
   it("still rejects SERVICE", () => {

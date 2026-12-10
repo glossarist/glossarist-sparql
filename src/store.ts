@@ -220,7 +220,7 @@ export class QuadStore {
    * match is an existence check), and a bound graph restricts to that graph.
    * Without a graph the default view is the union of all graphs. Results are
    * in insertion order. */
-  match(s?: Term, p?: Term, o?: Term, g?: Term): Quad[] {
+  match(s?: Term, p?: Term, o?: Term, g?: Term): (Quad & { g?: Term })[] {
     this.finalize();
     const si = s ? this.lookup(s) : undefined;
     const pi = p ? this.lookup(p) : undefined;
