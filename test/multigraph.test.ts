@@ -144,4 +144,21 @@ describe("evaluator: graph scoping", () => {
     const rd = evaluate(st, describe as never) as { quads: unknown[] };
     expect(rd.quads.length).toBeGreaterThan(0);
   });
+
+  it("DESCRIBE's closure is scoped by FROM, not just its WHERE clause", () => {
+    const st = new QuadStore();
+    const shared = iri("https://example.org/shared");
+    st.insert({ s: shared, p: label, o: literal("in g1"), g: iri(G1) });
+    st.insert({ s: shared, p: label, o: literal("in g2"), g: iri(G2) });
+    const scoped = evaluate(st, parseQuery(`DESCRIBE <https://example.org/shared> FROM <${G1}>`) as never) as { quads: { o: { value: string } }[] };
+    expect(scoped.quads.map((q) => q.o.value)).toEqual(["in g1"]);
+    const unscoped = evaluate(st, parseQuery(`DESCRIBE <https://example.org/shared>`) as never) as { quads: unknown[] };
+    expect(unscoped.quads).toHaveLength(2);
+  });
+
+  it("DESCRIBE with FROM NAMED alone describes nothing (empty default graph)", () => {
+    const st = storeWithGraphs();
+    const rd = evaluate(st, parseQuery(`DESCRIBE ?s FROM NAMED <${G1}> WHERE { ?s ?p ?o }`) as never) as { quads: unknown[] };
+    expect(rd.quads).toHaveLength(0);
+  });
 });

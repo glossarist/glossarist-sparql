@@ -1,6 +1,6 @@
 // SPARQL v0 subset: tokenizer -> recursive-descent parser -> AST.
 // SELECT (DISTINCT) / ASK / CONSTRUCT / DESCRIBE (VarOrIri+ | '*', simple
-// DESCRIBE over the single default graph); BGPs (a, prefixed names, literals);
+// DESCRIBE over the queried dataset view); BGPs (a, prefixed names, literals);
 // OPTIONAL; UNION; VALUES; FILTER (comparisons, regex/lang/datatype/bound,
 // &&, ||, !); ORDER BY / LIMIT / OFFSET; PREFIX / BASE; subqueries;
 // BIND(expr AS ?var); SELECT (expr AS ?var) projections; aggregates
@@ -11,14 +11,12 @@
 // ZeroOrOnePath (`elt?`); `^` and the mods bind tighter than `|`. A bare `?`
 // (no following name) is a PathMod, a `?name` is a variable — same
 // disambiguation the spec grammar makes.
+// Named graphs: GRAPH (VarOrIri) GroupGraphPattern, and dataset selection with
+// FROM / FROM NAMED on every query form (see parseDatasetClause).
 // Deliberately out of scope v0: sequence paths (p/q), negated paths (!...),
-// named graphs, SERVICE, UPDATE; dataset selection (FROM/FROM NAMED) — DESCRIBE
-// is simple DESCRIBE over the default graph only (no dataset descriptions);
-// solution modifiers after CONSTRUCT/DESCRIBE (trailing LIMIT etc. are ignored,
-// the CONSTRUCT precedent). Known-unsupported features fail with explicit
-// errors naming the feature (see parseGroup / parseVerb): the
-// store is single-graph, so FROM/FROM NAMED and GRAPH point at the tracked
-// multi-graph redesign, SERVICE and negated paths simply say "not supported".
+// SERVICE, UPDATE; solution modifiers after CONSTRUCT/DESCRIBE (trailing LIMIT
+// etc. are ignored, the CONSTRUCT precedent). Known-unsupported features fail
+// with explicit errors naming the feature (see parseGroup / parseVerb).
 import { iri, blank, literal, isVar, type Term, type PatternTerm, type TriplePattern } from "./terms.js";
 
 export class SparqlSyntaxError extends Error {}

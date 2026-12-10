@@ -5,7 +5,7 @@
 // after the BGP-level solution ceiling; property paths (alternatives,
 // inverse, zero-or-more / one-or-more / zero-or-one) evaluate with ALP cycle
 // protection. DESCRIBE is simple DESCRIBE (§16.2): the symmetric closure of
-// each described term over the single default graph — no dataset descriptions.
+// each described term over the queried dataset view.
 import type { Query, SelectQuery, Group, GroupElement, Expr, PathExpr, OrderItem, Dataset } from "./sparql-parser.js";
 import { isVar, termKey, literal, iri, type Term, type PatternTerm, type TriplePattern, type Quad } from "./terms.js";
 
@@ -509,13 +509,14 @@ export function evaluate(store: { match(s?: Term, p?: Term, o?: Term): Quad[]; s
   }
 
   if (query.form === "describe") {
-    // Simple DESCRIBE (SPARQL 1.1 §16.2) over the single default graph: with a
+    // Simple DESCRIBE (SPARQL 1.1 §16.2) over the queried dataset view: with a
     // WHERE clause it is evaluated first and the described terms are the
     // distinct values of the described variables (plus any IRIs given
     // verbatim); without one, only the verbatim IRIs. The result is the
     // symmetric closure of each term — every triple where it is the subject
     // plus every triple where it is the object. Unknown resources honestly
-    // yield an empty graph. No dataset descriptions; FROM stays unsupported.
+    // yield an empty graph. A FROM clause scopes the closure as well as the
+    // WHERE clause; FROM NAMED alone leaves the default view empty.
     const solutions = query.where ? evalGroup(query.where, view, input, ctx, dsc) : input;
     const described = new Map<string, Term>();
     for (const solution of solutions) {
@@ -528,7 +529,7 @@ export function evaluate(store: { match(s?: Term, p?: Term, o?: Term): Quad[]; s
     const quads: Quad[] = [];
     const seen = new Set<string>();
     for (const t of described.values()) {
-      for (const q of [...store.match(t, undefined, undefined), ...store.match(undefined, undefined, t)]) {
+      for (const q of [...view.match(t, undefined, undefined), ...view.match(undefined, undefined, t)]) {
         const key = `${termKey(q.s)}|${termKey(q.p)}|${termKey(q.o)}`;
         if (seen.has(key)) continue; // a triple matching on both sides is emitted once
         seen.add(key);
