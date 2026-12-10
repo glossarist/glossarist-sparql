@@ -326,7 +326,7 @@ describe("SPARQL EXISTS / NOT EXISTS", () => {
   });
 });
 
-describe("SPARQL DESCRIBE (simple DESCRIBE over the single default graph)", () => {
+describe("SPARQL DESCRIBE (simple DESCRIBE over the queried dataset view)", () => {
   // ex:a --ex:related--> ex:b        ex:a also appears on the object side
   // ex:a --ex:label--> "A"           (ex:c --ex:related--> ex:a)
   // ex:b --ex:label--> "B"
