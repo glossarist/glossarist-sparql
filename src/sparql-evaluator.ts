@@ -6,7 +6,7 @@
 // inverse, zero-or-more / one-or-more / zero-or-one) evaluate with ALP cycle
 // protection. DESCRIBE is simple DESCRIBE (§16.2): the symmetric closure of
 // each described term over the single default graph — no dataset descriptions.
-import type { Query, SelectQuery, Group, GroupElement, Expr, PathExpr, OrderItem } from "./sparql-parser.js";
+import type { Query, SelectQuery, Group, GroupElement, Expr, PathExpr, OrderItem, Dataset } from "./sparql-parser.js";
 import { isVar, termKey, literal, iri, type Term, type PatternTerm, type TriplePattern, type Quad } from "./terms.js";
 
 export class SparqlTimeoutError extends Error {}
@@ -19,7 +19,12 @@ const MAX_SOLUTIONS_DEFAULT = 100_000;
 // codeql[js/incomplete-hostname-regexp] Plain IRI string constant, never used as a RegExp.
 const XSD = "http://www.w3.org/2001/XMLSchema#";
 
-type Store = { match(s?: Term, p?: Term, o?: Term): Quad[] };
+type StorableQuad = Quad & { g?: Term };
+type Store = { match(s?: Term, p?: Term, o?: Term, g?: Term): StorableQuad[]; graphs?(): Term[] };
+/** A scoped view over the store: the whole corpus, one named graph, or a FROM
+ * selection. Structurally a Store, so it threads through every evaluator
+ * function unchanged. */
+type View = Store;
 
 class EvalCtx {
   constructor(readonly deadline: number, readonly maxSolutions: number) {}
@@ -126,11 +131,68 @@ function evalBgp(store: Store, triples: TriplePattern[], input: Solution[], ctx:
   return solutions;
 }
 
-function evalGroup(group: Group, store: Store, input: Solution[], ctx: EvalCtx): Solution[] {
+/** A view scoped to one named graph, or to the FROM NAMED set when given. */
+function graphView(store: View, g: Term | null, dataset: Dataset | undefined): View {
+  const named = dataset?.named?.length ? dataset.named : null;
+  const gval = g?.value ?? null;
+  return {
+    match(s?, p?, o?) {
+      const quads = store.match(s, p, o, g ?? undefined);
+      if (!named || !gval) return named && !gval ? [] : quads; // empty named scope matches nothing
+      return quads.filter((q) => q.g !== undefined && q.g.value === gval);
+    },
+  };
+}
+
+/** A view scoped by the dataset clause: FROM restricts the default view to the
+ * union of the listed graphs; FROM NAMED scopes GRAPH (and empties the default
+ * view when no FROM is given, per SPARQL 1.1). Without a clause, the default
+ * view is the union of all graphs (documented union-default deviation). */
+function datasetView(store: View, dataset: Dataset | undefined): View {
+  if (!dataset) return store;
+  const fromSet = dataset.default.length ? new Set(dataset.default.map((t) => t.value)) : null;
+  const namedSet = dataset.named.length ? new Set(dataset.named.map((t) => t.value)) : null;
+  return {
+    match(s?, p?, o?, g?) {
+      // FROM NAMED without FROM: the default graph is empty; GRAPH still runs.
+      if (namedSet && !fromSet && g === undefined) return [];
+      const quads = store.match(s, p, o, g);
+      if (!fromSet) return quads;
+      return quads.filter((q) => q.g !== undefined && fromSet.has(q.g.value));
+    },
+    graphs() {
+      const names = store.graphs?.() ?? [];
+      return namedSet ? names.filter((t) => namedSet.has(t.value)) : names;
+    },
+  };
+}
+
+function evalGroup(group: Group, store: View, input: Solution[], ctx: EvalCtx, dataset: Dataset | undefined): Solution[] {
   let solutions = input;
   const filters: Expr[] = [];
   for (const element of group) {
     if (element.type === "filter") { filters.push(element.expr); continue; }
+    if (element.type === "graph") {
+      // GRAPH (VarOrIri) GroupGraphPattern: scope the group to one named graph;
+      // a variable name binds the graph IRI per solution. The enumeration set
+      // is FROM NAMED when given, otherwise every named graph in the store.
+      const name = element.name;
+      const names = dataset?.named?.length ? dataset.named : (store.graphs?.() ?? []);
+      if (isVar(name)) {
+        const next: Solution[] = [];
+        for (const gname of names) {
+          const gv = graphView(store, gname, dataset);
+          const seeded = solutions.map((solution) => ({ ...solution, [name.name]: gname } as Solution));
+          next.push(...evalGroup(element.group, gv, seeded, ctx, dataset));
+          ctx.check(next.length);
+        }
+        solutions = next;
+        continue;
+      }
+      const gv = graphView(store, name, dataset);
+      solutions = evalGroup(element.group, gv, solutions, ctx, dataset);
+      continue;
+    }
     if (element.type === "bgp") {
       solutions = evalBgp(store, element.triples, solutions, ctx);
       continue;
@@ -143,7 +205,7 @@ function evalGroup(group: Group, store: Store, input: Solution[], ctx: EvalCtx):
       const inner = element.group;
       const next: Solution[] = [];
       for (const solution of solutions) {
-        const extended = evalGroup(inner, store, [solution], ctx);
+        const extended = evalGroup(inner, store, [solution], ctx, dataset);
         if (extended.length > 0) next.push(...extended);
         else next.push(solution);
         ctx.check(next.length);
@@ -154,7 +216,9 @@ function evalGroup(group: Group, store: Store, input: Solution[], ctx: EvalCtx):
     if (element.type === "subselect") {
       // A subquery is evaluated bottom-up against the store with the outer
       // deadline and cost ceiling, then hash-joined on the shared variables.
-      const inner = evalSelectPipeline(element.query, store, ctx);
+      // Its own dataset clause scopes it (a subquery does not inherit FROM).
+      const view = datasetView(store, element.query.dataset);
+      const inner = evalSelectPipeline(element.query, view, ctx);
       solutions = hashJoin(solutions, projectSolutions(inner.solutions, projectionNames(element.query)), ctx);
       continue;
     }
@@ -172,13 +236,13 @@ function evalGroup(group: Group, store: Store, input: Solution[], ctx: EvalCtx):
     if (element.type === "minus") {
       // MINUS is evaluated bottom-up (independently of the outer bindings),
       // then subtracted per the SPARQL 1.1 compatibility rules.
-      const right = evalGroup(element.group, store, [{}], ctx);
+      const right = evalGroup(element.group, store, [{}], ctx, dataset);
       solutions = evalMinus(solutions, right);
       continue;
     }
     if (element.type === "union") {
       const next: Solution[] = [];
-      for (const branch of element.groups) next.push(...evalGroup(branch, store, solutions, ctx));
+      for (const branch of element.groups) next.push(...evalGroup(branch, store, solutions, ctx, dataset));
       ctx.check(next.length);
       solutions = next;
       continue;
@@ -243,7 +307,7 @@ function evalExpr(expr: Expr, solution: Solution, store: Store, ctx: EvalCtx): T
       // Evaluate the pattern against the store with the current solution
       // substituted in; the row is kept iff the pattern matches (negated for
       // NOT EXISTS). Inner variables are scoped to the EXISTS pattern.
-      const found = evalGroup(expr.pattern, store, [solution], ctx).length > 0;
+      const found = evalGroup(expr.pattern, store, [solution], ctx, undefined).length > 0;
       const truth = found !== expr.negated;
       return truth ? literal("true", { datatype: `${XSD}boolean` }) : literal("false", { datatype: `${XSD}boolean` });
     }
@@ -332,7 +396,8 @@ function effectiveBoolean(term: Term | null): boolean | null {
  * DISTINCT, OFFSET, LIMIT. Used by the top-level SELECT form and by
  * in-group subqueries. */
 function evalSelectPipeline(query: SelectQuery, store: Store, ctx: EvalCtx): { solutions: Solution[]; allVars: string[] } {
-  let solutions = evalGroup(query.where, store, [{}], ctx);
+  const view = datasetView(store, query.dataset);
+  let solutions = evalGroup(query.where, view, [{}], ctx, query.dataset);
   const allVars = collectVars(query.where);
 
   // Aggregation (GROUP BY, or the implicit single group when aggregates
@@ -414,14 +479,16 @@ export interface DescribeResult { quads: Quad[] }
 export function evaluate(store: { match(s?: Term, p?: Term, o?: Term): Quad[]; size: number }, query: Query, opts: EvalOptions = {}): SelectResult | boolean | ConstructResult | DescribeResult {
   const ctx = new EvalCtx(opts.deadlineMs ?? Date.now() + 5_000, opts.maxSolutions ?? MAX_SOLUTIONS_DEFAULT);
   const input: Solution[] = [{}];
+  const view = datasetView(store, query.dataset);
+  const dsc = query.dataset;
 
   if (query.form === "ask") {
-    const solutions = evalGroup(query.where, store, input, ctx);
+    const solutions = evalGroup(query.where, view, input, ctx, dsc);
     return solutions.length > 0;
   }
 
   if (query.form === "construct") {
-    const solutions = evalGroup(query.where, store, input, ctx);
+    const solutions = evalGroup(query.where, view, input, ctx, dsc);
     const quads: Quad[] = [];
     const seen = new Set<string>();
     for (const solution of solutions) {
@@ -449,7 +516,7 @@ export function evaluate(store: { match(s?: Term, p?: Term, o?: Term): Quad[]; s
     // symmetric closure of each term — every triple where it is the subject
     // plus every triple where it is the object. Unknown resources honestly
     // yield an empty graph. No dataset descriptions; FROM stays unsupported.
-    const solutions = query.where ? evalGroup(query.where, store, input, ctx) : input;
+    const solutions = query.where ? evalGroup(query.where, view, input, ctx, dsc) : input;
     const described = new Map<string, Term>();
     for (const solution of solutions) {
       const terms = query.terms === null
