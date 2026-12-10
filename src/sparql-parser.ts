@@ -16,7 +16,7 @@
 // is simple DESCRIBE over the default graph only (no dataset descriptions);
 // solution modifiers after CONSTRUCT/DESCRIBE (trailing LIMIT etc. are ignored,
 // the CONSTRUCT precedent). Known-unsupported features fail with explicit
-// errors naming the feature (see noDatasetClause / parseGroup / parseVerb): the
+// errors naming the feature (see parseGroup / parseVerb): the
 // store is single-graph, so FROM/FROM NAMED and GRAPH point at the tracked
 // multi-graph redesign, SERVICE and negated paths simply say "not supported".
 import { iri, blank, literal, isVar, type Term, type PatternTerm, type TriplePattern } from "./terms.js";
@@ -41,13 +41,17 @@ export interface GroupCondition { expr: Expr; as?: string }
 /** One ORDER BY condition: a variable or a bracketted expression. */
 export type OrderItem = { kind: "var"; name: string; desc: boolean } | { kind: "expr"; expr: Expr; desc: boolean };
 
+/** DatasetClause per SPARQL 1.1 §13: FROM builds the default view (union of
+ * the listed graphs), FROM NAMED scopes GRAPH. Absent = the whole store. */
+export type Dataset = { default: Term[]; named: Term[] };
+
 export type Query =
-  | { form: "select"; distinct: boolean; vars: string[] | null; selectExprs: SelectExpr[]; groupBy: GroupCondition[]; having: Expr[]; where: Group; order: OrderItem[]; limit: number | null; offset: number }
-  | { form: "ask"; where: Group }
-  | { form: "construct"; template: TriplePattern[]; where: Group }
+  | { form: "select"; distinct: boolean; vars: string[] | null; selectExprs: SelectExpr[]; groupBy: GroupCondition[]; having: Expr[]; where: Group; order: OrderItem[]; limit: number | null; offset: number; dataset?: Dataset }
+  | { form: "ask"; where: Group; dataset?: Dataset }
+  | { form: "construct"; template: TriplePattern[]; where: Group; dataset?: Dataset }
   /** DESCRIBE (VarOrIri+ | '*') [WHERE Group]: `terms === null` is the '*'
    * form, `where === null` is a bare describe (no WHERE clause). */
-  | { form: "describe"; terms: PatternTerm[] | null; where: Group | null };
+  | { form: "describe"; terms: PatternTerm[] | null; where: Group | null; dataset?: Dataset };
 export type SelectQuery = Extract<Query, { form: "select" }>;
 
 /** Property path expression per SPARQL 1.1 §18.3: a predicate IRI, its inverse,
@@ -70,6 +74,7 @@ export type GroupElement =
   | { type: "subselect"; query: SelectQuery }
   | { type: "bind"; expr: Expr; name: string }
   | { type: "minus"; group: Group }
+  | { type: "graph"; name: PatternTerm; group: Group }
   | { type: "filter"; expr: Expr };
 export type Group = GroupElement[];
 
@@ -172,16 +177,27 @@ function eatKw(st: St, word: string): void { if (!isKw(st, word)) throw new Spar
 function next(st: St): Token { const t = st.toks[st.i++]; if (!t) throw new SparqlSyntaxError("unexpected end of query"); return t; }
 function punct(st: St, p: string): void { const t = next(st); if (t.kind !== "punct" || t.text !== p) throw new SparqlSyntaxError(`expected "${p}", got ${t.text}`); }
 
-/** Rejects a DatasetClause (`FROM` / `FROM NAMED` iri) at one of the grammatical
- * positions where the SPARQL grammar allows it before WHERE — SELECT/ASK/
- * CONSTRUCT/DESCRIBE and in-group subqueries. The store is single-graph (named
- * graphs in v1), so an honest "not supported" naming the feature beats the
- * generic `expected "{", got FROM` — and DESCRIBE's loose term scan would
- * otherwise silently drop the clause. Keywords are case-insensitive per the
- * spec. */
-function noDatasetClause(st: St): void {
-  const t = peek(st);
-  if (t?.kind === "kw" && t.text.toUpperCase() === "FROM") throw new SparqlSyntaxError("FROM/FROM NAMED not supported: single-graph store (multi-graph redesign tracked)");
+/** DatasetClause := 'FROM' ( DefaultGraphClause | 'NAMED' SourceSelector )+
+ *  — supported since the multi-graph store: FROM restricts the default view
+ *  to the union of the listed graphs, FROM NAMED scopes GRAPH. Keywords are
+ *  case-insensitive per the spec. */
+function parseDatasetClause(st: St): Dataset | undefined {
+  if (!isKw(st, "FROM")) return undefined;
+  const ds: Dataset = { default: [], named: [] };
+  while (isKw(st, "FROM")) {
+    next(st);
+    if (isKw(st, "NAMED")) {
+      next(st);
+      const pt = patternTermToken(st, next(st));
+      if (isVar(pt)) throw new SparqlSyntaxError("FROM NAMED expects an IRI, not a variable");
+      ds.named.push(pt);
+    } else {
+      const pt = patternTermToken(st, next(st));
+      if (isVar(pt)) throw new SparqlSyntaxError("FROM expects an IRI, not a variable");
+      ds.default.push(pt);
+    }
+  }
+  return ds.default.length || ds.named.length ? ds : undefined;
 }
 
 function resolvePname(st: St, pname: string): string {
@@ -372,11 +388,14 @@ function parseGroup(st: St): Group {
       group.push(parseValues(st));
       continue;
     }
-    // Known-unsupported graph patterns, rejected explicitly instead of falling
-    // through to the generic "unexpected token in pattern" (keywords are
-    // case-insensitive per the spec; neither word is ever a valid term here).
+    // GRAPH (VarOrIri) GroupGraphPattern — scoping a group to one named graph
+    // (a variable binds the graph IRI per solution).
     if (t.kind === "kw" && t.text.toUpperCase() === "GRAPH") {
-      throw new SparqlSyntaxError("GRAPH not supported: single-graph store (multi-graph redesign tracked)");
+      next(st);
+      const name = patternTermToken(st, next(st));
+      const inner = parseGroup(st);
+      group.push({ type: "graph", name, group: inner });
+      continue;
     }
     if (t.kind === "kw" && t.text.toUpperCase() === "SERVICE") {
       throw new SparqlSyntaxError("SERVICE not supported");
@@ -607,10 +626,10 @@ function parseSelectQuery(st: St): SelectQuery {
     }
     if (vars.length === 0 && selectExprs.length === 0) throw new SparqlSyntaxError("expected variables, (expr AS ?var), or * after SELECT");
   }
-  noDatasetClause(st);
+  const dataset = parseDatasetClause(st);
   if (isKw(st, "WHERE")) next(st);
   const where = parseGroup(st);
-  const q: SelectQuery = { form: "select", distinct, vars, selectExprs, groupBy: [], having: [], where, order: [], limit: null, offset: 0 };
+  const q: SelectQuery = { form: "select", distinct, vars, selectExprs, groupBy: [], having: [], where, order: [], limit: null, offset: 0, dataset: dataset ?? undefined };
   parseSolutionModifier(st, q);
   if (q.vars === null && q.groupBy.length > 0) {
     throw new SparqlSyntaxError("SELECT * is not allowed with GROUP BY"); // §16.1.1
@@ -645,24 +664,22 @@ export function parseQuery(input: string): Query {
   if (form.kind !== "kw") throw new SparqlSyntaxError("expected SELECT, ASK, CONSTRUCT or DESCRIBE");
 
   if (form.text === "ASK") {
-    noDatasetClause(st);
+    const dataset = parseDatasetClause(st);
     if (isKw(st, "WHERE")) next(st);
     const where = parseGroup(st);
-    return { form: "ask", where };
+    return { form: "ask", where, dataset: dataset ?? undefined };
   }
 
   if (form.text === "CONSTRUCT") {
     const template = parseConstructTemplate(st);
-    noDatasetClause(st);
+    const dataset = parseDatasetClause(st);
     if (isKw(st, "WHERE")) next(st);
     const where = parseGroup(st);
-    return { form: "construct", template, where };
+    return { form: "construct", template, where, dataset: dataset ?? undefined };
   }
 
   if (form.text === "DESCRIBE") {
     // DescribeQuery := 'DESCRIBE' (VarOrIri+ | '*') DatasetClause* WhereClause?
-    // — DatasetClause is out of scope (single-graph store), so VarOrIri+ |
-    // '*' followed by an optional WHERE group is the accepted surface.
     let terms: PatternTerm[] | null = null;
     if (peek(st)?.kind === "punct" && peek(st)!.text === "*") next(st);
     else {
@@ -675,12 +692,10 @@ export function parseQuery(input: string): Query {
       }
       if (terms.length === 0) throw new SparqlSyntaxError("expected resource (IRI or variable) or * after DESCRIBE");
     }
-    // The DatasetClause* position is rejected explicitly; without this check the
-    // clause would be silently dropped (where === null, trailing tokens unparsed).
-    noDatasetClause(st);
+    const dataset = parseDatasetClause(st);
     let where: Group | null = null;
     if (isKw(st, "WHERE")) { next(st); where = parseGroup(st); }
-    return { form: "describe", terms, where };
+    return { form: "describe", terms, where, dataset: dataset ?? undefined };
   }
 
   if (form.text !== "SELECT") throw new SparqlSyntaxError(`unsupported form: ${form.text}`);

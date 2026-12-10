@@ -101,9 +101,10 @@ export function readJsonld(doc: Doc): Quad[] {
   return quads;
 }
 
-/** Parse and load into a QuadStore; returns the store. */
-export function readJsonldIntoStore(doc: Doc, store: { insert(q: Quad): boolean }): number {
+/** Parse and load into a QuadStore; returns the store. `graph` names the
+ * target named graph (multi-graph store); omitted = the default graph. */
+export function readJsonldIntoStore(doc: Doc, store: { insert(q: Quad & { g?: import("./terms.js").Term }): boolean }, graph?: import("./terms.js").Term): number {
   let count = 0;
-  for (const q of readJsonld(doc)) if (store.insert(q)) count++;
+  for (const q of readJsonld(doc)) count += store.insert(graph ? { ...q, g: graph } : q) ? 1 : 0;
   return count;
 }

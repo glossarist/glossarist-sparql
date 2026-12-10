@@ -29,6 +29,8 @@ export function termKey(t: Term): string {
 }
 
 export type Quad = { s: Term; p: Term; o: Term };
+/** A quad may carry its named graph; `g === undefined` is the default graph. */
+export type GraphQuad = Quad & { g?: Term };
 
 export type Var = { kind: "var"; name: string };
 export type PatternTerm = Term | Var;
