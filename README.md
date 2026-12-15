@@ -1,6 +1,8 @@
 # glossarist-sparql
 
 Roll-our-own SPARQL engine for glossarist data — pure TypeScript, zero dependencies, runs in Workers / Node / browsers.
+> **Documentation:** <https://www.glossarist.org/docs/software/glossarist-sparql> — part of the [Glossarist suite](https://www.glossarist.org/docs/software/) (8 products, one concept model).
+
 
 - **Quadstore** — dictionary-encoded, SPO/POS/OSP indexes
 - **JSON-LD reader** — losslessly parses glossarist-js's deterministic compact JSON-LD projection back to quads
