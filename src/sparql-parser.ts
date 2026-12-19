@@ -78,8 +78,6 @@ export type Group = GroupElement[];
 
 export type { TriplePattern };
 
-const RESERVED = new Set(["SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "WHERE", "DISTINCT", "OPTIONAL", "UNION", "FILTER", "ORDER", "BY", "ASC", "DESC", "LIMIT", "OFFSET", "PREFIX", "BASE", "REGEX", "LANG", "DATATYPE", "BOUND", "A", "VALUES", "TRUE", "FALSE", "STR", "GROUP", "HAVING", "SEPARATOR"]);
-
 const AGGREGATES = new Set(["COUNT", "SUM", "MIN", "MAX", "AVG", "SAMPLE", "GROUP_CONCAT"]);
 
 type Token =
@@ -112,9 +110,14 @@ export function tokenize(input: string): Token[] {
         tag = input.slice(j + 2, k).toLowerCase(); j = k;
       } else if (input[j + 1] === "^" && input[j + 2] === "^") {
         let k = j + 3, dt = "";
-        if (input[k] === "<") { k++; while (input[k] !== ">") { dt += input[k]; k++; } }
-        else { k++; while (k < input.length && nameChar(input[k])) { dt += input[k]; k++; } }
-        tag = dt; j = k - 1;
+        if (input[k] === "<") {
+          k++;
+          while (k < input.length && input[k] !== ">") { dt += input[k]; k++; }
+          tag = dt; j = k; // skip the closing '>'
+        } else {
+          while (k < input.length && (nameChar(input[k]) || input[k] === ":")) { dt += input[k]; k++; }
+          tag = dt; j = k - 1;
+        }
       }
       toks.push({ kind: "string", text: out, tag });
       i = j + 1; continue;
@@ -128,10 +131,14 @@ export function tokenize(input: string): Token[] {
       if (out.length === 0) { toks.push({ kind: "punct", text: c }); i++; continue; }
       toks.push({ kind: "var", text: out }); i = j; continue;
     }
+    if (c === "<" && input[i + 1] === "=") { toks.push({ kind: "punct", text: "<=" }); i += 2; continue; }
     if (c === "<") {
+      // IRIREF only when a closing '>' follows before any whitespace; otherwise
+      // the relational operator '<' (e.g. FILTER (?x < 10)).
       let j = i + 1, out = "";
-      while (j < input.length && input[j] !== ">") { out += input[j]; j++; }
-      toks.push({ kind: "iri", text: out }); i = j + 1; continue;
+      while (j < input.length && input[j] !== ">" && !/\s/.test(input[j])) { out += input[j]; j++; }
+      if (input[j] === ">") { toks.push({ kind: "iri", text: out }); i = j + 1; continue; }
+      toks.push({ kind: "punct", text: "<" }); i++; continue;
     }
     if (c === "_" && input[i + 1] === ":") {
       let j = i + 2, out = "";
@@ -148,8 +155,9 @@ export function tokenize(input: string): Token[] {
       let j = i, out = "";
       while (j < input.length && (nameChar(input[j]) || input[j] === ":")) { out += input[j]; j++; }
       if (out.includes(":")) toks.push({ kind: "pname", text: out });
-      else if (RESERVED.has(out.toUpperCase()) && out === out.toUpperCase() && RESERVED.has(out)) toks.push({ kind: "kw", text: out.toUpperCase() });
-      else toks.push({ kind: "kw", text: out }); // plain word (function names, TRUE/FALSE, or IRI-local leftovers)
+      // Keywords are case-insensitive per the spec; the `a` predicate shorthand
+      // is the one lowercase-only keyword.
+      else toks.push({ kind: "kw", text: out.length === 1 && out.toLowerCase() === "a" ? out : out.toUpperCase() });
       i = j; continue;
     }
     if (/[0-9]/.test(c) || (c === "-" && /[0-9]/.test(input[i + 1] ?? "")) || (c === "+" && /[0-9]/.test(input[i + 1] ?? ""))) {
@@ -160,7 +168,6 @@ export function tokenize(input: string): Token[] {
     if (c === "&" && input[i + 1] === "&") { toks.push({ kind: "punct", text: "&&" }); i += 2; continue; }
     if (c === "|" && input[i + 1] === "|") { toks.push({ kind: "punct", text: "||" }); i += 2; continue; }
     if (c === "!" && input[i + 1] === "=") { toks.push({ kind: "punct", text: "!=" }); i += 2; continue; }
-    if (c === "<" && input[i + 1] === "=") { toks.push({ kind: "punct", text: "<=" }); i += 2; continue; }
     if (c === ">" && input[i + 1] === "=") { toks.push({ kind: "punct", text: ">=" }); i += 2; continue; }
     toks.push({ kind: "punct", text: c }); i++;
   }
@@ -205,15 +212,21 @@ function resolvePname(st: St, pname: string): string {
   return ns + pname.slice(colon + 1);
 }
 
+/** A datatype tag is either a full IRI (`<...>`) or a prefixed name (`xsd:decimal`). */
+function resolveDatatype(st: St, tag: string | undefined): string | undefined {
+  if (!tag || !tag.includes(":") || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(tag)) return tag;
+  return resolvePname(st, tag);
+}
+
 function patternTermToken(st: St, t: Token): PatternTerm {
   if (t.kind === "var") return { kind: "var", name: t.text };
   if (t.kind === "kw" && t.text === "a") return iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
   if (t.kind === "iri") return iri(t.text);
   if (t.kind === "pname") return iri(resolvePname(st, t.text));
   if (t.kind === "bnode") return blank(t.text);
-  if (t.kind === "string") return literal(t.text, t.tag);
+  if (t.kind === "string") return literal(t.text, resolveDatatype(st, t.tag));
   if (t.kind === "number") return literal(t.text, { datatype: t.text.includes(".") ? "http://www.w3.org/2001/XMLSchema#decimal" : "http://www.w3.org/2001/XMLSchema#integer" });
-  if (t.kind === "kw" && (t.text === "true" || t.text === "false")) return literal(t.text, { datatype: "http://www.w3.org/2001/XMLSchema#boolean" });
+  if (t.kind === "kw" && (t.text === "TRUE" || t.text === "FALSE")) return literal(t.text.toLowerCase(), { datatype: "http://www.w3.org/2001/XMLSchema#boolean" });
   throw new SparqlSyntaxError(`unexpected token in pattern: ${t.text}`);
 }
 
@@ -419,7 +432,7 @@ function parseValues(st: St): { type: "values"; bindings: Record<string, Term | 
     const binding: Record<string, Term | null> = {};
     if (vars.length === 1) {
       const t = peek(st)!;
-      if (t.kind === "punct" && t.text === "UNDEF") { next(st); binding[vars[0]] = null; }
+      if (t.kind === "kw" && t.text === "UNDEF") { next(st); binding[vars[0]] = null; }
       else { const term = patternTerm(st); if (isVar(term)) throw new SparqlSyntaxError("variable not allowed in VALUES data block"); binding[vars[0]] = term; }
       bindings.push(binding);
       continue;
@@ -427,7 +440,7 @@ function parseValues(st: St): { type: "values"; bindings: Record<string, Term | 
     punct(st, "(");
     for (const v of vars) {
       const t = peek(st)!;
-      if (t.kind === "punct" && t.text === "UNDEF") { next(st); binding[v] = null; continue; }
+      if (t.kind === "kw" && t.text === "UNDEF") { next(st); binding[v] = null; continue; }
       const term = patternTerm(st);
       if (isVar(term)) throw new SparqlSyntaxError("variable not allowed in VALUES data block");
       binding[v] = term;
@@ -517,7 +530,7 @@ function parseCompare(st: St): Expr {
   for (;;) {
     const t = peek(st);
     if (t?.kind === "punct" && ["=", "!="].includes(t.text)) { next(st); left = { type: "compare", op: t.text as "=" | "!=", left, right: parsePrimary(st) }; continue; }
-    if (t?.kind === "punct" && (t.text === "<" || t.text === "<=") && !(st.toks[st.i + 1]?.kind === "iri")) { next(st); left = { type: "compare", op: t.text as "<" | "<=", left, right: parsePrimary(st) }; continue; }
+    if (t?.kind === "punct" && (t.text === "<" || t.text === "<=")) { next(st); left = { type: "compare", op: t.text as "<" | "<=", left, right: parsePrimary(st) }; continue; }
     if (t?.kind === "punct" && (t.text === ">" || t.text === ">=")) { next(st); left = { type: "compare", op: t.text as ">" | ">=", left, right: parsePrimary(st) }; continue; }
     break;
   }
