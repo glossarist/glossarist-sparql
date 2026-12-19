@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "packageManager": "npm",
+  "testRunner": "vitest",
+  "reporters": ["clear-text", "json"],
+  "jsonReporter": { "fileName": "reports/mutation/mutation.json" },
+  "coverageAnalysis": "perTest",
+  "concurrency": 6,
+  "timeoutMS": 15000,
+  "incremental": true,
+  "incrementalFile": "reports/mutation/stryker-incremental.json",
+  "mutate": [
+    "src/sparql-parser.ts",
+    "src/sparql-evaluator.ts"
+  ],
+  "thresholds": { "high": 80, "low": 60, "break": 0 }
+}
